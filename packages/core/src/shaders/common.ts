@@ -63,6 +63,20 @@ const FLAG_EXTERNAL_EXPOSURE : u32 = 1024u;
 fn hasFlag(bit : u32) -> bool { return (C.flags & bit) != 0u; }
 `;
 
+/**
+ * Round-to-nearest-even before a store into an rgba16float storage texture. WebGPU leaves the rounding of such a store to the implementation, and
+ * Chrome on Metal (Apple M5 Pro, Chrome 159) TRUNCATES toward zero (half the values land one ulp low, mean relative error -3.4e-4), while
+ * `pack2x16float` rounds to nearest. A history that is re-stored every frame (the accumulated colour, the lock state) then settles about
+ * 0.5 ulp / alpha below its mean (alpha 1/32: -1.1 %). A value that is already an exact f16 can't round again, so on a platform that rounds
+ * to nearest the stored bytes are identical. Clamped to the finite f16 range first (an overflowing value stores inf either way).
+ */
+export const WGSL_F16 = /* wgsl */ `
+fn rn16(v : vec4f) -> vec4f {
+    let c = clamp(v, vec4f(-65504.0), vec4f(65504.0));
+    return vec4f(unpack2x16float(pack2x16float(c.xy)), unpack2x16float(pack2x16float(c.zw)));
+}
+`;
+
 /** Luma + YCoCg color space helpers (YCoCg gives tighter AABBs for history clamping). */
 export const WGSL_COLOR = /* wgsl */ `
 fn luma(c : vec3f) -> f32 {

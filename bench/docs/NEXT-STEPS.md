@@ -2701,6 +2701,15 @@ node scripts/measure-disocclusion-truth.mjs --validate --error Q3,Q19,Q30
 # truth precision check: the same with --gt-scale 2 --label scale2 (slide reads 625, not 675)
 ```
 
+## 26. History stores rounded to nearest — DONE (2026-12-15, from pmndrs/pathtracer#27)
+
+Chrome on Metal (Apple M5 Pro, Chrome 159) TRUNCATES an f32 `textureStore` into an `rgba16float` storage texture (49.9 % of random values land one ulp low, mean relative error -3.4e-4); `pack2x16float` rounds to nearest, and SwiftShader's store rounds to nearest. The accumulated colour (`history-0/1`, alpha = age / maxAccumulation) and the lock state (`locks-0/1`) are exponential histories re-stored every frame, so each lost half an ulp per frame and settled about 0.5 ulp / alpha low.
+
+- Fix: `rn16()` (`WGSL_F16` in `shaders/common.ts`) = `unpack2x16float(pack2x16float(clamp(v)))` per component pair, on the four `historyOut` / `locksOut` stores of `accumulate.ts`. It is idempotent (an exact f16 doesn't round again): bit-identical wherever the store already rounds. No setting: it only removes a platform bias. The accumulate golden hash moved (`733e241f` -> `7b93a0ff`).
+- Probe (pathtracer `--page f16-history-check`, noisy constant input, 96^2, 192 frames, last 32 averaged, no sharpening / shading detection / auto-exposure, M5 Pro Metal): output mean vs input mean, 0.6.0 -> fixed: amp 0.5 -6.2 % -> -4.1 % (two more seeds the same), amp 0.2 -2.7 % -> -0.65 %, amp 0.05 -1.2 % -> -0.09 %. So the truncation is about 1-2 % of the darkening at moderate noise, and nearly all of it at low noise.
+- The rest (-4 % at amp 0.5) is the history clamp / rectification clipping a noisy input from above (the same N11.5 effect pathtracer measured behind SVGF: -7 %); it grows with input noise and is not an f16 issue.
+- Not changed: `exposure-0/1` (1x1 state, re-stored values are tiny deltas around a deadband), `dilated-motion`, `easu-output` and `output` are per-frame values, not histories. The shading-change block memory is `rgba32uint` words of explicit `halfBits` (already round-to-nearest).
+
 ## Explicitly not planned (measured against)
 
 - Lanczos2/bicubic history filtering (+47% accumulate, no visible win).

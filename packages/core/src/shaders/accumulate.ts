@@ -1,4 +1,4 @@
-import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_TONEMAP } from './common';
+import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_F16, WGSL_TONEMAP } from './common';
 import { assembleShader } from './wgsl';
 
 /**
@@ -53,6 +53,7 @@ export const ACCUMULATE_SHADER = assembleShader(
     WGSL_CONSTANTS,
     WGSL_COLOR,
     WGSL_TONEMAP,
+    WGSL_F16,
     /* wgsl */ `
 @group(0) @binding(1) var inputColor : texture_2d<f32>;
 @group(0) @binding(2) var dilatedMotion : texture_2d<f32>;
@@ -267,8 +268,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     // Reset: the CPU flag, or the exposure pass's resolved reset (.a), which
     // folds in the app's GPU reset signal (a cut detector) without a readback.
     if (hasFlag(FLAG_RESET) || frameInfo.a > 0.5 || offscreen) {
-        textureStore(historyOut, gid.xy, vec4f(current, 1.0 / C.maxAccumulation));
-        textureStore(locksOut, gid.xy, vec4f(0.0, 0.0, 0.0, currentAlpha));
+        textureStore(historyOut, gid.xy, rn16(vec4f(current, 1.0 / C.maxAccumulation)));
+        textureStore(locksOut, gid.xy, rn16(vec4f(0.0, 0.0, 0.0, currentAlpha)));
         return;
     }
 
@@ -412,9 +413,9 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let rectifiedAlpha = mix(clamp(lockPrev.a, alphaMin, alphaMax), lockPrev.a, alphaRelax);
     let resultAlpha = clamp(mix(rectifiedAlpha, currentAlpha, alpha), 0.0, 1.0);
 
-    textureStore(historyOut, gid.xy, vec4f(result, newCount / C.maxAccumulation));
+    textureStore(historyOut, gid.xy, rn16(vec4f(result, newCount / C.maxAccumulation)));
     // b = shading-change factor (for the debug view); a = resolved alpha.
-    textureStore(locksOut, gid.xy, vec4f(lockLife, lockedLuma, shadingChange, resultAlpha));
+    textureStore(locksOut, gid.xy, rn16(vec4f(lockLife, lockedLuma, shadingChange, resultAlpha)));
 }
 `,
 );
