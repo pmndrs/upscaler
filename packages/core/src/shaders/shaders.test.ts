@@ -137,7 +137,9 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // 2026-11-27: Catmull-Rom history colour bounded by its 2x2 texels (#118).
     // 2026-11-28: fixed/external conditioning-exposure history correction
     // (#99; was 'de5cba82').
-    accumulate: '733e241f',
+    // 2026-12-15: history and locks stores rounded to nearest before the rgba16float write
+    // (Metal truncates; was '733e241f', see NEXT-STEPS §26).
+    accumulate: '7b93a0ff',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a
@@ -412,15 +414,25 @@ describe('alpha passthrough is unconditional', () => {
         // History .a is the accumulation age on its Catmull-Rom reprojection;
         // alpha must ride the locks buffer's spare .a on both store paths.
         expect(ACCUMULATE_SHADER).toContain(
-            'textureStore(locksOut, gid.xy, vec4f(0.0, 0.0, 0.0, currentAlpha));',
+            'textureStore(locksOut, gid.xy, rn16(vec4f(0.0, 0.0, 0.0, currentAlpha)));',
         );
         expect(ACCUMULATE_SHADER).toContain(
-            'textureStore(locksOut, gid.xy, vec4f(lockLife, lockedLuma, shadingChange, resultAlpha));',
+            'textureStore(locksOut, gid.xy, rn16(vec4f(lockLife, lockedLuma, shadingChange, resultAlpha)));',
         );
         expect(ACCUMULATE_SHADER).not.toContain('textureStore(locksOut, gid.xy, vec4f(0.0));');
         expect(ACCUMULATE_SHADER).toContain(
-            'textureStore(historyOut, gid.xy, vec4f(result, newCount / C.maxAccumulation));',
+            'textureStore(historyOut, gid.xy, rn16(vec4f(result, newCount / C.maxAccumulation)));',
         );
+    });
+
+    it('rounds every history store to nearest before the rgba16float write (Metal truncates, V905 of pmndrs/pathtracer)', () => {
+        const names = [...ACCUMULATE_SHADER.matchAll(/var (\w+) : texture_storage_2d<rgba16float, write>/g)].map((m) => m[1]);
+        expect(names.sort()).toEqual(['historyOut', 'locksOut']);
+        const stores = [...ACCUMULATE_SHADER.matchAll(/textureStore\((\w+), gid\.xy, (\w+)\(/g)].filter((m) => names.includes(m[1] as string));
+        expect(stores).toHaveLength(4);
+        for (const m of stores) expect(m[2]).toBe('rn16');
+        expect(ACCUMULATE_SHADER).toContain('fn rn16(v : vec4f) -> vec4f');
+        expect(ACCUMULATE_SHADER.match(/fn rn16\(/g)).toHaveLength(1);
     });
 
     it('bounds the Catmull-Rom history colour by its 2x2 texels, not the age', () => {
