@@ -139,7 +139,9 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // (#99; was 'de5cba82').
     // 2026-12-15: history and locks stores rounded to nearest before the rgba16float write
     // (Metal truncates; was '733e241f', see NEXT-STEPS §26).
-    accumulate: '7b93a0ff',
+    // 2026-12-17: rn16 rounds on the f32 bits (pack2x16float truncates on D3D12;
+    // was '7b93a0ff', NEXT-STEPS §26).
+    accumulate: '591b43f1',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a
@@ -425,7 +427,7 @@ describe('alpha passthrough is unconditional', () => {
         );
     });
 
-    it('rounds every history store to nearest before the rgba16float write (Metal truncates, V905 of pmndrs/pathtracer)', () => {
+    it('rounds every history store to nearest before the rgba16float write (Metal and D3D12 truncate, pmndrs/pathtracer#27)', () => {
         const names = [...ACCUMULATE_SHADER.matchAll(/var (\w+) : texture_storage_2d<rgba16float, write>/g)].map((m) => m[1]);
         expect(names.sort()).toEqual(['historyOut', 'locksOut']);
         const stores = [...ACCUMULATE_SHADER.matchAll(/textureStore\((\w+), gid\.xy, (\w+)\(/g)].filter((m) => names.includes(m[1] as string));
