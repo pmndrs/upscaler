@@ -2709,6 +2709,15 @@ Chrome on Metal (Apple M5 Pro, Chrome 159) TRUNCATES an f32 `textureStore` into 
 - Probe (pathtracer `--page f16-history-check`, noisy constant input, 96^2, 192 frames, last 32 averaged, no sharpening / shading detection / auto-exposure, M5 Pro Metal): output mean vs input mean, 0.6.0 -> fixed: amp 0.5 -6.2 % -> -4.1 % (two more seeds the same), amp 0.2 -2.7 % -> -0.65 %, amp 0.05 -1.2 % -> -0.09 %. So the truncation is about 1-2 % of the darkening at moderate noise, and nearly all of it at low noise.
 - The rest (-4 % at amp 0.5) is the history clamp / rectification clipping a noisy input from above (the same N11.5 effect pathtracer measured behind SVGF: -7 %); it grows with input noise and is not an f16 issue.
 - Not changed: `exposure-0/1` (1x1 state, re-stored values are tiny deltas around a deadband), `dilated-motion`, `easu-output` and `output` are per-frame values, not histories. The shading-change block memory is `rgba32uint` words of explicit `halfBits` (already round-to-nearest).
+- **2026-12-17, D3D12 follow-up:** on Chrome / D3D12 (RTX 3060 Laptop and Intel UHD, Chrome 158) `pack2x16float` truncates too (HLSL `f32tof16`), so the pack-based `rn16` above was a no-op there. `rn16` now rounds on the f32 bits: normal range `(a + 0xfff + ((a >> 13) & 1)) & ~0x1fff` with the sign kept, f16 subnormals `round(x * 2^24) / 2^24` (ties to even), clamp to +-65504 as before, NaN / inf patterns passed through. TS twin + boundary tests: `shaders/f16.test.ts` (every half, every tie and its f32 neighbours, a 400k-value sweep). GPU check: `node scripts/verify-f16-rounding.mjs [--software] [--chrome-args "--use-adapter-luid=<high>,<low>"]` (`bench/f16-rounding.html`): stores of 65536 values and an alpha 1/32 history drift, three lanes.
+
+  | adapter | plain store | 0.6.1 pack `rn16` | bit `rn16` |
+  |---|---|---|---|
+  | RTX 3060 / D3D12: only rtz, mean rel err, drift | 0.493, -3.39e-4, -1.08 % | 0.493, -3.39e-4, -1.08 % | 0, -2.5e-7, -1.4e-6 |
+  | Intel UHD / D3D12 | same as NVIDIA | same | same |
+  | SwiftShader | rounds (172 f16-subnormal values truncated) | rounds (same 172 subnormals truncated) | rounds, all values |
+
+  On a platform whose pack already rounds to nearest (Metal, SwiftShader in the normal range) both forms give the same rounded value, so the stored bytes are unchanged there; they differ only for |x| < 2^-14 where the old pack truncated (SwiftShader) and the bit form rounds. Correction to the note above: the shading-change block memory's `halfBits` also goes through `pack2x16float`, so it truncates on D3D12; it is not a feedback history (each slot is one fresh rounding of the current block mean), so this costs at most one ulp per slot and no drift. Not changed.
 
 ## Explicitly not planned (measured against)
 

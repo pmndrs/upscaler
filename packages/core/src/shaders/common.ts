@@ -65,15 +65,25 @@ fn hasFlag(bit : u32) -> bool { return (C.flags & bit) != 0u; }
 
 /**
  * Round-to-nearest-even before a store into an rgba16float storage texture. WebGPU leaves the rounding of such a store to the implementation, and
- * Chrome on Metal (Apple M5 Pro, Chrome 159) TRUNCATES toward zero (half the values land one ulp low, mean relative error -3.4e-4), while
- * `pack2x16float` rounds to nearest. A history that is re-stored every frame (the accumulated colour, the lock state) then settles about
- * 0.5 ulp / alpha below its mean (alpha 1/32: -1.1 %). A value that is already an exact f16 can't round again, so on a platform that rounds
- * to nearest the stored bytes are identical. Clamped to the finite f16 range first (an overflowing value stores inf either way).
+ * Chrome on Metal (Apple M5 Pro, Chrome 159) and on D3D12 (RTX 3060 and Intel UHD, Chrome 158) TRUNCATES toward zero (half the values land one
+ * ulp low, mean relative error -3.4e-4). A history that is re-stored every frame (the accumulated colour, the lock state) then settles about
+ * 0.5 ulp / alpha below its mean (alpha 1/32: -1.1 %). A value that is already an exact f16 can't round again, so after this the store is exact
+ * on every platform, and where the store already rounds to nearest the stored bytes are unchanged.
+ *
+ * The rounding is done on the f32 bits, not with `unpack2x16float(pack2x16float(v))`: `pack2x16float` itself truncates on D3D12 (HLSL
+ * `f32tof16`), so that form was a no-op there (pmndrs/pathtracer#27). Normal f16 range: add half an f16 ulp minus one (0xfff, 13 dropped bits)
+ * plus the lowest kept bit (ties to even), then clear the 13 bits; a carry into the exponent is the correct rounding up to the next binade.
+ * f16 subnormals (|x| < 2^-14): a multiple of 2^-24, `round` is ties-to-even. Clamped to the finite f16 range first, so nothing rounds to
+ * inf (65504 is exact); NaN / inf bit patterns are passed through untouched. TS twin and boundary tests: `f16.test.ts`.
  */
 export const WGSL_F16 = /* wgsl */ `
 fn rn16(v : vec4f) -> vec4f {
     let c = clamp(v, vec4f(-65504.0), vec4f(65504.0));
-    return vec4f(unpack2x16float(pack2x16float(c.xy)), unpack2x16float(pack2x16float(c.zw)));
+    let u = bitcast<vec4u>(c);
+    let a = u & vec4u(0x7fffffffu);
+    let normal = bitcast<vec4f>((u & vec4u(0x80000000u)) | ((a + vec4u(0xfffu) + ((a >> vec4u(13u)) & vec4u(1u))) & vec4u(0xffffe000u)));
+    let tiny = round(c * 16777216.0) * (1.0 / 16777216.0);
+    return select(select(normal, tiny, a < vec4u(0x38800000u)), c, a >= vec4u(0x7f800000u));
 }
 `;
 
