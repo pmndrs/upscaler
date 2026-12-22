@@ -1515,13 +1515,15 @@ export class UpscalerCore<THandle = GPUTexture> {
                 label: 'upscale-shading-change',
                 timestampWrites: this._timer?.passDescriptor('shadingChange'),
             });
-            // Half-resolution grid: one thread per 2×2 render block (the pass
-            // covers a 16×16 render tile per workgroup — see shadingChange.ts).
+            // One thread per 4×4 render block (the pass covers a 32×32 render
+            // tile per workgroup — see shadingChange.ts). The bench's frozen
+            // forms run a thread per 2×2.
+            const block = this._shadingChangeShader ? 2 : 4;
             this._shadingChangePass.dispatch(
                 shadingPass,
                 shadingBindGroup,
-                Math.max(1, Math.ceil(this._renderWidth / 2)),
-                Math.max(1, Math.ceil(this._renderHeight / 2)),
+                Math.max(1, Math.ceil(this._renderWidth / block)),
+                Math.max(1, Math.ceil(this._renderHeight / block)),
             );
             shadingPass.end();
             shadingSignalView = this._shadingSignal!.createView();
