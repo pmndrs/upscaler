@@ -66,6 +66,8 @@ upscaler's output.
   `upscaler.init()`. Raw dispatch no longer compiles synchronously.
 - **Browsers:** Chrome/Edge 113+. Other engines work to the extent their WebGPU
   implementation does; the project's GPU verification runs on Chrome.
+- **`shader-f16`** is optional. On a device created with it, accumulate's upsample runs
+  in 16-bit arithmetic, which is faster on phones; without it the same code runs in 32.
 - **`timestamp-query`** is optional and only used when GPU timing is opted into
   (`gpuTiming: true`; off by default). Without it, `upscaler.gpuTimings` stays empty
   and nothing else changes. It's often missing on mobile.

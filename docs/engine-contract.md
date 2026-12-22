@@ -50,8 +50,9 @@ core.encode(encoder, { color, depth, velocity, deltaTime }, { near, far, perspec
   keeps the taps. Switching forms keeps history: the stored exposure eases
   toward the new form's target like any other change.
 - **Optional features.** With `timestamp-query` on the device, `gpuTiming: true`
-  fills `core.gpuTimings`. Without it the timer silently does nothing. Nothing else
-  is feature-gated.
+  fills `core.gpuTimings`. Without it the timer silently does nothing. With
+  `shader-f16`, accumulate's upsample runs in 16-bit arithmetic. Nothing else is
+  feature-gated.
 - **Device loss.** After `device.lost` resolves, `isReady` turns false and
   dispatches throw `UpscalerNotReadyError` (`reason: 'device-lost'`). Recreate
   the core on the new device.
