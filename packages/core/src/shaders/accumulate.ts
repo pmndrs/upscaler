@@ -1,4 +1,4 @@
-import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_F16, WGSL_TONEMAP } from './common';
+import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_F16, WGSL_TONEMAP, wgslHalf } from './common';
 import { assembleShader } from './wgsl';
 
 // The offset of each of the 3×3 taps, and which of the axes' weights are its own.
@@ -10,24 +10,27 @@ const TAPS = [
 
 // One tap of the upsample. They are written out because on an iPhone the loop,
 // which picked the weights out of their vectors by index, cost a fifth of the pass.
-const tap = ([offset, column, row]: string[]): string => /* wgsl */ `    {
+// At 16 bits the moments are of each tap's distance from the middle one.
+const tap = (f16: boolean) => ([offset, column, row]: string[]): string => /* wgsl */ `    {
         let coord = clamp(baseTexel + vec2i(${offset}), vec2i(0), maxCoord);
         let w = weightX.${column} * weightY.${row};
         let src = textureLoad(inputColor, coord, 0);
-        let c = tonemapInvertible(src.rgb * exposure);
+        let c = halfTonemap(src.rgb * exposure);
         colorSum += c * w;
         // Alpha takes the same weights but none of the conditioning — it is
         // already bounded, and tonemapping a coverage value is meaningless.
-        alphaSum += src.a * w;
+        let srcAlpha = half(src.a);
+        alphaSum += srcAlpha * w;
         weightSum += w;
 
-        let ycc = rgbToYCoCg(c);
-        m1 += ycc;
-        m2 += ycc * ycc;
+        let ycc = halfYCoCg(c);${f16 && offset === '0, 0' ? '\n        middle = ycc;' : ''}
+        let apart = ${f16 ? '(ycc - middle) * MOMENT_SCALE' : 'ycc'};
+        m1 += apart;
+        m2 += apart * apart;
         boxMin = min(boxMin, ycc);
         boxMax = max(boxMax, ycc);
-        alphaMin = min(alphaMin, src.a);
-        alphaMax = max(alphaMax, src.a);
+        alphaMin = min(alphaMin, srcAlpha);
+        alphaMax = max(alphaMax, srcAlpha);
     }
 `;
 
@@ -79,7 +82,8 @@ const tap = ([offset, column, row]: string[]): string => /* wgsl */ `    {
  * - 12: shading-change response, ceil(render/2) (r32float from
  *       shadingChange.ts; 1×1 zero dummy when the detector is off)
  */
-export const ACCUMULATE_SHADER = assembleShader(
+const createAccumulateShader = (f16: boolean): string => assembleShader(
+    wgslHalf(f16),
     WGSL_CONSTANTS,
     WGSL_COLOR,
     WGSL_TONEMAP,
@@ -99,6 +103,11 @@ export const ACCUMULATE_SHADER = assembleShader(
 @group(0) @binding(12) var shadingChangeTex : texture_2d<f32>;
 
 const PI : f32 = 3.14159265358979;
+// Lifts the 16-bit moments: their squares on a nearly flat surface would
+// otherwise vanish and close the variance box.
+const MOMENT_SCALE : half = ${f16 ? '16.0' : '1.0'};
+// Above any conditioned color, and within 16 bits.
+const HALF_LIMIT : f32 = ${f16 ? '6.0e4' : '1.0e5'};
 // How hard a fully-reactive pixel snaps to the current frame in the blend.
 const REACTIVE_STRENGTH : f32 = 0.9;
 // Variance-clip gamma: how many standard deviations of the current
@@ -146,11 +155,12 @@ const SHADING_AGE : f32 = 0.75;        // max fraction of accumulation dropped o
 
 // Lanczos2 kernel (the same window FSR2 uses for its upsample taps), for the
 // three taps along one axis at once.
-fn lanczos2(x : vec3f) -> vec3f {
+fn lanczos2(x : half3) -> half3 {
+    const near : half = ${f16 ? '0.005' : '1.0e-4'};
     let ax = abs(x);
-    let px = PI * max(ax, vec3f(1.0e-4));
+    let px = half(PI) * max(ax, half3(near));
     let lobe = 2.0 * sin(px) * sin(px * 0.5) / (px * px);
-    return select(select(lobe, vec3f(0.0), ax >= vec3f(2.0)), vec3f(1.0), ax < vec3f(1.0e-4));
+    return select(select(lobe, half3(0.0), ax >= half3(2.0)), half3(1.0), ax < half3(near));
 }
 
 // Catmull-Rom history sampling via 5 bilinear fetches (Jimenez SIGGRAPH'16).
@@ -219,6 +229,15 @@ fn clipToAABB(center : vec3f, extents : vec3f, color : vec3f) -> vec3f {
     return center + dir * t;
 }
 
+// tonemapInvertible and rgbToYCoCg in half.
+fn halfTonemap(color : vec3f) -> half3 {
+    let c = half3(${f16 ? 'min(color, vec3f(HALF_LIMIT))' : 'color'});
+    return c / (1.0 + max(max(c.r, c.g), max(c.b, 0.0)));
+}
+fn halfYCoCg(c : half3) -> half3 {
+    return half3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid : vec3u) {
     if (any(vec2f(gid.xy) >= C.displaySize)) { return; }
@@ -246,31 +265,33 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let baseTexel = vec2i(round(srcPos));
     let maxCoord = vec2i(C.renderSize) - 1;
 
-    var colorSum = vec3f(0.0);
-    var alphaSum = 0.0;
-    var weightSum = 0.0;
-    var m1 = vec3f(0.0); // YCoCg first moment
-    var m2 = vec3f(0.0); // YCoCg second moment
-    var boxMin = vec3f(1.0e5);
-    var boxMax = vec3f(-1.0e5);
-    var alphaMin = 1.0e5;
-    var alphaMax = -1.0e5;
+    var colorSum = half3(0.0);
+    var alphaSum = half(0.0);
+    var weightSum = half(0.0);
+    var m1 = half3(0.0); // YCoCg first moment
+    var m2 = half3(0.0); // YCoCg second moment
+    var boxMin = half3(half(HALF_LIMIT));
+    var boxMax = half3(-half(HALF_LIMIT));
+    var alphaMin = half(HALF_LIMIT);
+    var alphaMax = -half(HALF_LIMIT);
+    var middle = half3(0.0);
 
     // The kernel is separable and a clamped tap keeps its column and its row,
     // so six evaluations give the nine weights that one per tap and axis did.
     let tapMin = vec2f(clamp(baseTexel - 1, vec2i(0), maxCoord));
     let tapMid = vec2f(clamp(baseTexel, vec2i(0), maxCoord));
     let tapMax = vec2f(clamp(baseTexel + 1, vec2i(0), maxCoord));
-    let weightX = lanczos2(srcPos.x - vec3f(tapMin.x, tapMid.x, tapMax.x));
-    let weightY = lanczos2(srcPos.y - vec3f(tapMin.y, tapMid.y, tapMax.y));
+    let weightX = lanczos2(half3(srcPos.x - vec3f(tapMin.x, tapMid.x, tapMax.x)));
+    let weightY = lanczos2(half3(srcPos.y - vec3f(tapMin.y, tapMid.y, tapMax.y)));
 
-${TAPS.map(tap).join('')}
+${(f16 ? [TAPS[4]!, ...TAPS.filter((_, index) => index !== 4)] : TAPS).map(tap(f16)).join('')}
     // Lanczos lobes go negative — dering by clamping into the local box.
     var current = yCoCgToRgb(clamp(
-        rgbToYCoCg(colorSum / max(weightSum, 1.0e-4)),
-        boxMin, boxMax,
+        rgbToYCoCg(vec3f(colorSum) / max(f32(weightSum), 1.0e-4)),
+        vec3f(boxMin), vec3f(boxMax),
     ));
-    let currentAlpha = clamp(alphaSum / max(weightSum, 1.0e-4), alphaMin, alphaMax);
+    let alphaRange = vec2f(f32(alphaMin), f32(alphaMax));
+    let currentAlpha = clamp(f32(alphaSum) / max(f32(weightSum), 1.0e-4), alphaRange.x, alphaRange.y);
 
     // Confidence in the current sample: 1 when a jittered sample landed on
     // this display pixel, lower when we're interpolating between samples.
@@ -317,10 +338,12 @@ ${TAPS.map(tap).join('')}
     var sampleCount = history.a * C.maxAccumulation;
 
     //* Neighborhood Statistics (YCoCg)
-    let mean = m1 / 9.0;
-    let variance = max(m2 / 9.0 - mean * mean, vec3f(0.0));
+${f16 ? `    let lean = vec3f(m1) / (9.0 * f32(MOMENT_SCALE));
+    let mean = vec3f(middle) + lean;
+    let variance = max(vec3f(m2) / (9.0 * f32(MOMENT_SCALE * MOMENT_SCALE)) - lean * lean, vec3f(0.0));` : `    let mean = m1 / 9.0;
+    let variance = max(m2 / 9.0 - mean * mean, vec3f(0.0));`}
     let curY = rgbToYCoCg(current).x;
-    let contrast = boxMax.x - boxMin.x;
+    let contrast = f32(boxMax.x - boxMin.x);
 
     //* Shading Change (from the signed-difference pyramid pass)
     // Half-render-resolution response in [0,1]; a zero dummy is bound when the
@@ -426,7 +449,7 @@ ${TAPS.map(tap).join('')}
     // is then 0 too, so the clamp stays hard); for any positive constant it
     // folds to the constant itself.
     let alphaRelax = stillRelax / max(STILL_CLAMP_RELAX, 1.0e-6);
-    let rectifiedAlpha = mix(clamp(lockPrev.a, alphaMin, alphaMax), lockPrev.a, alphaRelax);
+    let rectifiedAlpha = mix(clamp(lockPrev.a, alphaRange.x, alphaRange.y), lockPrev.a, alphaRelax);
     let resultAlpha = clamp(mix(rectifiedAlpha, currentAlpha, alpha), 0.0, 1.0);
 
     textureStore(historyOut, gid.xy, rn16(vec4f(result, newCount / C.maxAccumulation)));
@@ -435,3 +458,11 @@ ${TAPS.map(tap).join('')}
 }
 `,
 );
+
+/** The accumulate pass at 32 bits throughout. */
+export const ACCUMULATE_SHADER = createAccumulateShader(false);
+/**
+ * The same pass with its upsample at 16 bits, for a device with `shader-f16`.
+ * History and its blend stay at 32, where rounding would build up over frames.
+ */
+export const ACCUMULATE_HALF_SHADER = createAccumulateShader(true);

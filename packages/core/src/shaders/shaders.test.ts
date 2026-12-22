@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import * as accumulateModule from './accumulate';
-import { ACCUMULATE_SHADER } from './accumulate';
+import { ACCUMULATE_HALF_SHADER, ACCUMULATE_SHADER } from './accumulate';
 import * as blitModule from './blit';
 import { BLIT_SHADER } from './blit';
 import { DEBUG_SHADER } from './debug';
@@ -53,6 +53,7 @@ const ALL_SHADERS: Record<string, string> = {
     reconstructCrossFrame: RECONSTRUCT_CROSS_FRAME_SHADER,
     shadingChange: SHADING_CHANGE_SHADER,
     accumulate: ACCUMULATE_SHADER,
+    accumulateHalf: ACCUMULATE_HALF_SHADER,
     luminancePyramid: LUMINANCE_PYRAMID_SHADER,
     // Frozen bench identity (exposure-serial-v1), pre-parallel production.
     luminancePyramidSerial: LUMINANCE_PYRAMID_SERIAL_SHADER,
@@ -75,6 +76,7 @@ const BASELINE_BINDING_COUNTS: Record<string, number> = {
     // 11 since 2026-10-05: per-block memory in/out (NEXT-STEPS §14).
     shadingChange: 11,
     accumulate: 13,
+    accumulateHalf: 13,
     // 8 since 2026-11-20: the GPU reset signal, resolved into exposure .a —
     // the frozen serial form too (it shares the head and epilogue).
     luminancePyramid: 8,
@@ -143,7 +145,9 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // was '7b93a0ff', NEXT-STEPS §26).
     // 2026-12-22: the upsample weights from three kernel values an axis; same bits (was '591b43f1').
     // 2026-12-22: the nine upsample taps written out; within one f16 step (was 'd0c60cac').
-    accumulate: '16e63a4b',
+    // 2026-12-22: the upsample in `half`, f32 here; same bits (was '16e63a4b').
+    accumulate: '11abc852',
+    accumulateHalf: 'fad3e3fb',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a
@@ -473,7 +477,7 @@ describe('alpha passthrough is unconditional', () => {
             'let alphaRelax = stillRelax / max(STILL_CLAMP_RELAX, 1.0e-6);',
         );
         expect(ACCUMULATE_SHADER).toContain(
-            'let rectifiedAlpha = mix(clamp(lockPrev.a, alphaMin, alphaMax), lockPrev.a, alphaRelax);',
+            'let rectifiedAlpha = mix(clamp(lockPrev.a, alphaRange.x, alphaRange.y), lockPrev.a, alphaRelax);',
         );
     });
 });
@@ -490,6 +494,14 @@ describe('linear HDR output domain', () => {
             expect(source).toContain('texture_storage_2d<rgba16float, write>');
             expect(source).not.toContain('texture_storage_2d<rgba8unorm, write>');
         }
+    });
+});
+
+describe('16-bit accumulate', () => {
+    it('asks for 16-bit floats in the half form only', () => {
+        // A device without the feature refuses a shader that so much as names the type.
+        expect(ACCUMULATE_HALF_SHADER.startsWith('enable f16;')).toBe(true);
+        expect(ACCUMULATE_SHADER).not.toMatch(/\bf16\b/);
     });
 });
 
