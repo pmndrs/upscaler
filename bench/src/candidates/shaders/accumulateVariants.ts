@@ -117,7 +117,7 @@ export const ACCUMULATE_TAP_CLAMP_HISTORY_SHADER = replaceHistoryDeRing(
 );
 
 /** Production's conditioning-exposure part of the history correction (issue #99). */
-const CONDITIONING_DELTA = /* wgsl */ `    if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
+const CONDITIONING_DELTA = /* wgsl */ `    if ((hasFlag(FLAG_SHADING_CHANGE) || !hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
         historyRatio = historyRatio * (exposure / framePrev.r);
     }
 `;
@@ -142,7 +142,7 @@ export const ACCUMULATE_UNCORRECTED_CONDITIONING_SHADER = replaceOnce(
  */
 export const ACCUMULATE_CONDITIONING_CORRECTION_SHADER = replaceOnce(
     ACCUMULATE_SHADER,
-    '(!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4',
+    '(hasFlag(FLAG_SHADING_CHANGE) || !hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4',
     'framePrev.r > 1.0e-4',
 );
 

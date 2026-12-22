@@ -595,7 +595,7 @@ resolver variant, with debug visualization for every signal that scales the box.
 
 - **Current status:** Host pre-exposure parity adopted (2026-07-21, NEXT-STEPS item 2).
   A fixed or app-supplied conditioning exposure is corrected the same way (2026-11-28,
-  issue #99, NEXT-STEPS §23); auto-exposure drift stays uncorrected by design.
+  issue #99, NEXT-STEPS §23); auto-exposure drift is corrected while the relight runs.
 - **Local implementation:** The pyramid publishes the app's `preExposureTexture` value
   in the 1×1 exposure texel's `.b` (1.0 when absent) and meters auto-exposure
   host-invariantly (divides host out of the measured average, as FSR2 divides
@@ -617,10 +617,11 @@ resolver variant, with debug visualization for every signal that scales the box.
   app can step these in one frame; uncorrected, a 1 → 4 step on Q12 read −15.5 % and
   8 → 1 on Q20 +157 % (15 hot pixels), fading over 50+ frames. Corrected, both stay at
   the conditioning floor.
-- **Still divergent:** Auto-exposure changes are not ratio-corrected; adaptation is
-  eased (`ADAPT_SPEED`), so the per-frame mismatch is small, and it moves old history
-  toward the new lighting. Correcting it measured +55 % Q15 drift lag and +10 % on Q9
-  with no flicker gain (`accumulate-conditioning-correction-v1`). (The shading-change
+- **Auto-exposure:** corrected only with `FLAG_SHADING_CHANGE` on. Without the relight,
+  the mismatch is what moves old history toward the new lighting, and correcting it
+  measured +55 % Q15 drift lag and +10 % on Q9 (`accumulate-conditioning-correction-v1`).
+  With the relight, the mismatch counts the change twice, and correcting it measured
+  −40 % on Q15 (2.73 → 1.64) and −53 % on Q9 (2.56 → 1.21). (The shading-change
   detector is unaffected either way: it scales both frames by the current
   conditioning exposure.)
 
@@ -1013,9 +1014,9 @@ factor before the invertible tonemap; `rcas.ts` or `blit.ts` later divides by th
 factor before linear/HDR output.
 
 This conditions the local accumulation range, but it does not guarantee unchanged final
-brightness. In particular, stored history is not corrected when auto-exposure adapts, so
-adaptation can cause pumping or trails (a fixed or external exposure change is
-corrected; see "Exposure history"). Toggle `settings.autoExposure`
+brightness. In particular, with `settings.detectShadingChanges` off, stored history is not
+corrected when auto-exposure adapts, so adaptation can cause pumping or trails (a fixed or
+external exposure change is always corrected; see "Exposure history"). Toggle `settings.autoExposure`
 (`FLAG_AUTO_EXPOSURE`); with it off, `settings.exposure` follows the same local path.
 Passing `dispatch({ exposureTexture })` overrides both values with the texture's red
 channel, but still feeds this local conditioning/history path. It is not a way to
