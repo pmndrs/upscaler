@@ -1,6 +1,36 @@
 import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_F16, WGSL_TONEMAP } from './common';
 import { assembleShader } from './wgsl';
 
+// The offset of each of the 3×3 taps, and which of the axes' weights are its own.
+const TAPS = [
+    ['-1, -1', 'x', 'x'], ['0, -1', 'y', 'x'], ['1, -1', 'z', 'x'],
+    ['-1, 0', 'x', 'y'], ['0, 0', 'y', 'y'], ['1, 0', 'z', 'y'],
+    ['-1, 1', 'x', 'z'], ['0, 1', 'y', 'z'], ['1, 1', 'z', 'z'],
+];
+
+// One tap of the upsample. They are written out because on an iPhone the loop,
+// which picked the weights out of their vectors by index, cost a fifth of the pass.
+const tap = ([offset, column, row]: string[]): string => /* wgsl */ `    {
+        let coord = clamp(baseTexel + vec2i(${offset}), vec2i(0), maxCoord);
+        let w = weightX.${column} * weightY.${row};
+        let src = textureLoad(inputColor, coord, 0);
+        let c = tonemapInvertible(src.rgb * exposure);
+        colorSum += c * w;
+        // Alpha takes the same weights but none of the conditioning — it is
+        // already bounded, and tonemapping a coverage value is meaningless.
+        alphaSum += src.a * w;
+        weightSum += w;
+
+        let ycc = rgbToYCoCg(c);
+        m1 += ycc;
+        m2 += ycc * ycc;
+        boxMin = min(boxMin, ycc);
+        boxMax = max(boxMax, ycc);
+        alphaMin = min(alphaMin, src.a);
+        alphaMax = max(alphaMax, src.a);
+    }
+`;
+
 /**
  * Reproject & accumulate — the core temporal upscaling pass (FSR2/3's
  * "accumulate" stage, with luminance-stability locks, reactive-mask handling,
@@ -234,28 +264,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let weightX = lanczos2(srcPos.x - vec3f(tapMin.x, tapMid.x, tapMax.x));
     let weightY = lanczos2(srcPos.y - vec3f(tapMin.y, tapMid.y, tapMax.y));
 
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let coord = clamp(baseTexel + vec2i(x, y), vec2i(0), maxCoord);
-            let w = weightX[x + 1] * weightY[y + 1];
-            let src = textureLoad(inputColor, coord, 0);
-            let c = tonemapInvertible(src.rgb * exposure);
-            colorSum += c * w;
-            // Alpha takes the same weights but none of the conditioning — it is
-            // already bounded, and tonemapping a coverage value is meaningless.
-            alphaSum += src.a * w;
-            weightSum += w;
-
-            let ycc = rgbToYCoCg(c);
-            m1 += ycc;
-            m2 += ycc * ycc;
-            boxMin = min(boxMin, ycc);
-            boxMax = max(boxMax, ycc);
-            alphaMin = min(alphaMin, src.a);
-            alphaMax = max(alphaMax, src.a);
-        }
-    }
-
+${TAPS.map(tap).join('')}
     // Lanczos lobes go negative — dering by clamping into the local box.
     var current = yCoCgToRgb(clamp(
         rgbToYCoCg(colorSum / max(weightSum, 1.0e-4)),
