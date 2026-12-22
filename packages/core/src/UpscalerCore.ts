@@ -1,4 +1,5 @@
 import { ComputePass } from './internal/ComputePass';
+import { RasterPass } from './internal/RasterPass';
 import { notReadyError } from './initializationError';
 import { ConstantsBuffer } from './internal/ConstantsBuffer';
 import { EveryTexelExposure } from './internal/EveryTexelExposure';
@@ -114,7 +115,20 @@ export interface UpscalerCoreOptions<THandle = GPUTexture> {
      * previous, y up (three's `velocity` node). See docs/engine-contract.md.
      */
     motionScale?: readonly [number, number];
+    /**
+     * How the display-size passes (accumulate, RCAS, blit, EASU) run: as
+     * compute passes that store to textures, or as fullscreen render passes
+     * drawn to the same textures. Both run the same shader body. `'render'`
+     * is far cheaper on tile-based mobile GPUs (shaders/raster.ts). The
+     * output, history and locks textures are then requested as `drawn`, which
+     * a custom {@link TextureAllocator} must honor. Defaults to `'compute'`.
+     */
+    displayPasses?: 'compute' | 'render';
 }
+
+// The passes that visit every display pixel once, and so have a render form.
+const DISPLAY_PASSES: ReadonlySet<string> = new Set(['accumulate', 'rcas', 'spatialRcas', 'blit', 'easu', 'debug']);
+type DisplayPass = ComputePass | RasterPass;
 
 /** Bench-only exposure metering forms (EveryTexelExposure, NEXT-STEPS §17). */
 type ExposureMetering = 'taps' | 'every-texel' | 'every-texel-no-deadband' | 'every-quad' | 'every-quad-no-deadband';
@@ -281,17 +295,18 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _gpuTiming: boolean;
     private _linearSampler!: GPUSampler;
 
-    private _blitPass!: ComputePass;
-    private _easuPass!: ComputePass;
-    private _rcasPass!: ComputePass;
-    private _spatialRcasPass!: ComputePass;
+    private readonly _rasterDisplay: boolean;
+    private _blitPass!: DisplayPass;
+    private _easuPass!: DisplayPass;
+    private _rcasPass!: DisplayPass;
+    private _spatialRcasPass!: DisplayPass;
     private _reconstructPass!: ComputePass;
     private _reconstructLinearPass!: ComputePass;
     private _depthClipPass!: ComputePass;
     // Bench-only `camera` identity state (unused in production).
     private _reprojectBuffer: GPUBuffer | null = null;
     private readonly _reprojectData: (() => Float32Array<ArrayBuffer>) | null;
-    private _accumulatePass!: ComputePass;
+    private _accumulatePass!: DisplayPass;
     private _exposurePass!: ComputePass;
     // Every-texel metering (renders ≤ EVERY_TEXEL_MAX_TEXELS, NEXT-STEPS §17).
     // Optional like the shading detector: compiled async only once the size
@@ -305,7 +320,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _everyTexelActive = false;
     private _generateReactivePass!: ComputePass;
     private _shadingChangePass!: ComputePass;
-    private _debugPass!: ComputePass;
+    private _debugPass!: DisplayPass;
 
     private _path: UpscalePath = 'temporal';
     private _depthMode: DepthMode = 'hardware';
@@ -334,7 +349,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _initialized = false;
     private _generation = 0;
     private _deviceLost = false;
-    private readonly _passes = new Map<string, ComputePass>();
+    private readonly _passes = new Map<string, DisplayPass>();
     private readonly _requests = new Map<string, Promise<void>>();
     private readonly _failures = new Map<string, unknown>();
     private _effectiveSettings: RuntimeSettings;
@@ -427,6 +442,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._allocate = options.allocateTexture ??
             (createDeviceTextureAllocator(options.device) as unknown as TextureAllocator<THandle>);
         this._motionScale = options.motionScale ?? [0.5, -0.5];
+        this._rasterDisplay = options.displayPasses === 'render';
         this.settings = options.settings ?? {
             sharpness: 0.8,
             rcasDenoise: false,
@@ -605,23 +621,28 @@ export class UpscalerCore<THandle = GPUTexture> {
         };
         const [label, code] = shaders[name];
         const generation = this._generation;
-        const request = ComputePass.create(this._device, label, code).then(pass => {
+        const created: Promise<DisplayPass> = this._rasterDisplay && DISPLAY_PASSES.has(name)
+            ? RasterPass.create(this._device, label, code)
+            : ComputePass.create(this._device, label, code);
+        const request = created.then(pass => {
             if (generation !== this._generation || this._deviceLost) {
                 throw new Error('@pmndrs/upscaler: preparation cancelled by disposal or device loss.');
             }
             this._passes.set(name, pass);
+            // Only a display-size pass is ever anything but a compute pass.
+            const compute = pass as ComputePass;
             switch (name) {
                 case 'blit': this._blitPass = pass; break;
                 case 'easu': this._easuPass = pass; break;
                 case 'rcas': this._rcasPass = pass; break;
                 case 'spatialRcas': this._spatialRcasPass = pass; break;
-                case 'reconstruct': this._reconstructPass = pass; break;
-                case 'reconstructLinear': this._reconstructLinearPass = pass; break;
-                case 'depthClip': this._depthClipPass = pass; break;
+                case 'reconstruct': this._reconstructPass = compute; break;
+                case 'reconstructLinear': this._reconstructLinearPass = compute; break;
+                case 'depthClip': this._depthClipPass = compute; break;
                 case 'accumulate': this._accumulatePass = pass; break;
-                case 'exposure': this._exposurePass = pass; break;
-                case 'generateReactive': this._generateReactivePass = pass; break;
-                case 'shadingChange': this._shadingChangePass = pass; break;
+                case 'exposure': this._exposurePass = compute; break;
+                case 'generateReactive': this._generateReactivePass = compute; break;
+                case 'shadingChange': this._shadingChangePass = compute; break;
                 case 'debug': this._debugPass = pass; break;
             }
         }).catch(error => {
@@ -1179,35 +1200,43 @@ export class UpscalerCore<THandle = GPUTexture> {
         exposure: GPUTextureView,
         alpha: GPUTextureView,
     ): void {
-        const bindGroup = this._blitPass.createBindGroup([
+        this._encodeDisplay(encoder, this._blitPass, [
             { buffer: this._constantsLate.buffer },
             input,
             this._linearSampler,
             exposure,
             this._outputView(),
             alpha,
-        ]);
-        const pass = encoder.beginComputePass({
-            label: 'upscale-blit',
-            timestampWrites: this._timer?.passDescriptor('blit'),
-        });
-        this._blitPass.dispatch(pass, bindGroup, this._displayWidth, this._displayHeight);
-        pass.end();
+        ], 'upscale-blit', 'blit');
+    }
+
+    // A display-size pass in whichever form it was compiled. `entries` are in
+    // the compute form's binding order either way: the render form draws to
+    // the entries at the storage bindings instead of binding them.
+    private _encodeDisplay(
+        encoder: GPUCommandEncoder,
+        pass: DisplayPass,
+        entries: Array<GPUBindingResource>,
+        label: string,
+        timer: string,
+    ): void {
+        const timestampWrites = this._timer?.passDescriptor(timer);
+        if (pass instanceof RasterPass) {
+            pass.encode(encoder, entries, timestampWrites);
+            return;
+        }
+        const computePass = encoder.beginComputePass({ label, timestampWrites });
+        pass.dispatch(computePass, pass.createBindGroup(entries), this._displayWidth, this._displayHeight);
+        computePass.end();
     }
 
     private _encodeSpatial(encoder: GPUCommandEncoder, colorGPU: GPUTexture): void {
         //* EASU — edge-adaptive upscale into the display-res intermediate
-        const easuBindGroup = this._easuPass.createBindGroup([
+        this._encodeDisplay(encoder, this._easuPass, [
             { buffer: this._constantsLate.buffer },
             colorGPU.createView(),
             this._easuOutput!.createView(),
-        ]);
-        const easuPass = encoder.beginComputePass({
-            label: 'upscale-easu',
-            timestampWrites: this._timer?.passDescriptor('easu'),
-        });
-        this._easuPass.dispatch(easuPass, easuBindGroup, this._displayWidth, this._displayHeight);
-        easuPass.end();
+        ], 'upscale-easu', 'easu');
 
         //* RCAS — sharpen in the caller's color domain
         const exposureView = this._exposure![0].createView();
@@ -1524,7 +1553,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         }
 
         //* Accumulate — jittered upsample + history reprojection/rectification
-        const accumulateBindGroup = this._accumulatePass.createBindGroup([
+        this._encodeDisplay(encoder, this._accumulatePass, [
             { buffer: this._constantsLate.buffer },
             colorGPU.createView(),
             this._dilatedMotion!.createView(),
@@ -1538,22 +1567,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             reactiveView,
             exposurePrev.createView(),
             shadingSignalView,
-        ]);
-        const accumulatePass = encoder.beginComputePass({
-            label: 'upscale-accumulate',
-            timestampWrites: this._timer?.passDescriptor('accumulate'),
-        });
-        this._accumulatePass.dispatch(
-            accumulatePass,
-            accumulateBindGroup,
-            this._displayWidth,
-            this._displayHeight,
-        );
-        accumulatePass.end();
+        ], 'upscale-accumulate', 'accumulate');
 
         //* Output — debug view, RCAS sharpen, or plain resolve
         if (this._effectiveSettings.debugView !== DebugView.None) {
-            const debugBindGroup = this._debugPass.createBindGroup([
+            this._encodeDisplay(encoder, this._debugPass, [
                 { buffer: this._constantsLate.buffer },
                 this._dilatedMotion!.createView(),
                 this._masks!.createView(),
@@ -1564,18 +1582,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                 colorGPU.createView(),
                 reactiveView,
                 this._outputView(),
-            ]);
-            const debugPass = encoder.beginComputePass({
-                label: 'upscale-debug',
-                timestampWrites: this._timer?.passDescriptor('output'),
-            });
-            this._debugPass.dispatch(
-                debugPass,
-                debugBindGroup,
-                this._displayWidth,
-                this._displayHeight,
-            );
-            debugPass.end();
+            ], 'upscale-debug', 'output');
         } else if (this._effectiveSettings.sharpness > 0) {
             this._encodeRcas(
                 encoder,
@@ -1601,19 +1608,13 @@ export class UpscalerCore<THandle = GPUTexture> {
         alpha: GPUTextureView,
     ): void {
         const rcasPass = this._path === 'spatial' ? this._spatialRcasPass : this._rcasPass;
-        const bindGroup = rcasPass.createBindGroup([
+        this._encodeDisplay(encoder, rcasPass, [
             { buffer: this._constantsLate.buffer },
             input,
             exposure,
             this._outputView(),
             alpha,
-        ]);
-        const pass = encoder.beginComputePass({
-            label: 'upscale-rcas',
-            timestampWrites: this._timer?.passDescriptor('rcas'),
-        });
-        rcasPass.dispatch(pass, bindGroup, this._displayWidth, this._displayHeight);
-        pass.end();
+        ], 'upscale-rcas', 'rcas');
     }
 
     // FSR is itself the anti-aliaser (the temporal path is a TAA-class
@@ -1699,18 +1700,21 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     //* Texture Allocation
 
+    // `drawn`: written by a render pass, never stored to (see CoreTextureDescriptor.drawn).
     private _createTexture(
         label: string,
         w: number,
         h: number,
         format: GPUTextureFormat,
         extraUsage = 0,
+        drawn = false,
     ): GPUTexture {
         return this._device.createTexture({
             label: `upscale-${label}`,
             size: { width: w, height: h },
             format,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | extraUsage,
+            usage: GPUTextureUsage.TEXTURE_BINDING | extraUsage |
+                (drawn ? GPUTextureUsage.RENDER_ATTACHMENT : GPUTextureUsage.STORAGE_BINDING),
         });
     }
 
@@ -1722,8 +1726,9 @@ export class UpscalerCore<THandle = GPUTexture> {
         w: number,
         h: number,
         format: CoreTextureFormat,
+        drawn = false,
     ): CoreTexture<THandle> {
-        return this._allocate({ label: `upscale-${label}`, width: w, height: h, format });
+        return this._allocate({ label: `upscale-${label}`, width: w, height: h, format, drawn });
     }
 
     private _allocateTextures(): void {
@@ -1737,7 +1742,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         if (!guidesOnly) {
             // Allocated like the guides so the caller samples it as an
             // ordinary engine texture.
-            this._output = this._createSharedTexture('output', dw, dh, 'rgba16float');
+            this._output = this._createSharedTexture('output', dw, dh, 'rgba16float', this._rasterDisplay);
             this._outputGPU = this._output.gpu;
 
             // Exposure is a 1×1 value read by every output path (blit/rcas), so
@@ -1760,7 +1765,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         });
 
         if (this._path === 'spatial') {
-            this._easuOutput = this._createTexture('easu-output', dw, dh, 'rgba16float');
+            this._easuOutput = this._createTexture('easu-output', dw, dh, 'rgba16float', 0, this._rasterDisplay);
         }
 
         //* Geometry guide set — the temporal front-end, also the whole of the
@@ -1801,12 +1806,12 @@ export class UpscalerCore<THandle = GPUTexture> {
         }
 
         if (this._path === 'temporal') {
-            const history0 = this._createSharedTexture('history-0', dw, dh, 'rgba16float');
-            const history1 = this._createSharedTexture('history-1', dw, dh, 'rgba16float');
+            const history0 = this._createSharedTexture('history-0', dw, dh, 'rgba16float', this._rasterDisplay);
+            const history1 = this._createSharedTexture('history-1', dw, dh, 'rgba16float', this._rasterDisplay);
             this._guideTex.history = [history0, history1];
             this._history = [history0.gpu, history1.gpu];
-            const locks0 = this._createSharedTexture('locks-0', dw, dh, 'rgba16float');
-            const locks1 = this._createSharedTexture('locks-1', dw, dh, 'rgba16float');
+            const locks0 = this._createSharedTexture('locks-0', dw, dh, 'rgba16float', this._rasterDisplay);
+            const locks1 = this._createSharedTexture('locks-1', dw, dh, 'rgba16float', this._rasterDisplay);
             this._guideTex.locks = [locks0, locks1];
             this._locks = [locks0.gpu, locks1.gpu];
             const reactiveGen = this._createSharedTexture('reactive-gen', rw, rh, 'rgba8unorm');
