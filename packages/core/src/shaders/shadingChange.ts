@@ -43,6 +43,13 @@ import { assembleShader } from './wgsl';
  * that. The pass also writes this frame's luma history (host-domain) for the
  * next frame's comparison.
  *
+ * Relight: the pass also estimates how much the light on each 4×4 block changed,
+ * for accumulate to scale its history by. Every 2×2 quad votes with the stops its
+ * mean moved by, flat quads the loudest, and a block takes its own votes together
+ * with its 16×16 tile's. A change counts when it lies outside what jitter could
+ * show, or when the whole tile moves one way. Where the memory shows a block's
+ * mean jumping as much every frame, its average drift stands in for the jump.
+ *
  * Bindings:
  * - 1: scene color, render size (linear HDR, host domain)
  * - 2: luma history in, render size (r32float; last frame's host-domain luma)
@@ -55,6 +62,9 @@ import { assembleShader } from './wgsl';
  * - 9: block memory in (rgba32uint, ⌈w/4⌉ × (⌈h/4⌉ + ⌈h/8⌉): the 4×4 blocks'
  *      rows, then the 8×8 blocks' rows; 8 f16 means per texel)
  * - 10: block memory out (rgba32uint storage, same layout)
+ * - 11: relight out (rgba16float storage, ⌈render/4⌉; r = how much brighter the
+ *       light on the 4×4 block is than last frame, less one; 0 where nothing
+ *       shows it changed)
  */
 export const SHADING_CHANGE_SHADER = assembleShader(
     WGSL_CONSTANTS,
@@ -70,6 +80,7 @@ export const SHADING_CHANGE_SHADER = assembleShader(
 @group(0) @binding(8) var masks : texture_2d<f32>;
 @group(0) @binding(9) var blockMemoryIn : texture_2d<u32>;
 @group(0) @binding(10) var blockMemoryOut : texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(11) var relightOut : texture_storage_2d<rgba16float, write>;
 
 // Per-thread block state: x = current-luma sum, y = reprojected previous-luma
 // sum, z = current-luma² sum, w = previous-luma² sum (each frame's own
@@ -82,10 +93,14 @@ var<workgroup> tileSums : array<vec4f, 64>;
 // 1 where any texel of the thread's 2×2 moved, was disoccluded or reset: the
 // block's memory describes other content and restarts.
 var<workgroup> tileMoving : array<f32, 64>;
+// Each thread's 2×2 quad's vote on how the light changed (relightVote).
+var<workgroup> tileVotes : array<vec4f, 64>;
 // This frame's reset: the CPU flag or the exposure pass's resolved reset (.a,
 // which folds in the app's GPU reset signal), or this pass's own priming.
 // Set once at the top of main.
 var<private> frameReset : bool;
+// What lumaPair read last frame around the texel: interpolated, least, most.
+var<private> before : vec3f;
 
 // The detector's first frame after turning on mid-history (a late compile or
 // a runtime toggle — UpscalerCore never restarts history for either): its
@@ -127,6 +142,38 @@ const SHADING_MEMORY_JUMP_GAIN : f32 = 1.5;
 // Render-px motion above which a block's stored means describe other content.
 const SHADING_MEMORY_STILL_PX : f32 = 0.05;
 
+//* Relight
+// The ratio of this frame's light to the last one's, for accumulate to scale
+// its history by. The variance box is as wide as the texture is contrasty, so
+// it lets stale light through on exactly the busy texels and rings them.
+// Contrast at which a flat quad's weight stops growing.
+const RELIGHT_GRAIN : f32 = 0.02;
+// Weight the wider area's reading carries against a block's own: about that of
+// one flat quad, so plain wall speaks for the busy blocks beside it.
+const RELIGHT_PRIOR : f32 = 2000.0;
+// Share of the change that must lie outside what jitter alone could show...
+const RELIGHT_PROOF_LO : f32 = 0.15;
+const RELIGHT_PROOF_HI : f32 = 0.45;
+// ...or how far a 16×16 tile's quads must agree on its direction: light moves
+// them all one way, jitter some up and some down. Counted only above the noise
+// a tile of that contrast has.
+const RELIGHT_AGREE_LO : f32 = 0.5;
+const RELIGHT_AGREE_HI : f32 = 0.8;
+const RELIGHT_NOISE : f32 = 1.0;
+// Stops too small to act on, and the most to act on.
+const RELIGHT_LO : f32 = 0.003;
+const RELIGHT_HI : f32 = 0.009;
+const RELIGHT_MAX : f32 = 4.0;
+// A jump this × a block's usual one is a change of light, not shimmer.
+const RELIGHT_JUMP_LO : f32 = 2.5;
+const RELIGHT_JUMP_HI : f32 = 4.5;
+// Net ÷ total travel of a block's jumps from which they are a fade.
+const RELIGHT_FADE_LO : f32 = 0.6;
+const RELIGHT_FADE_HI : f32 = 0.9;
+// A drift counts from this × the usual jump. Shimmer alone averages to about 0.15.
+const RELIGHT_DRIFT_LO : f32 = 0.2;
+const RELIGHT_DRIFT_HI : f32 = 0.45;
+
 // Sums this texel's current luma, the previous frame's luma reprojected to the
 // same world position (jitter-delta compensated; the compared value is clamped
 // into the bilinear footprint's tap range — see below), and both squared.
@@ -144,6 +191,7 @@ fn lumaPair(
 ) -> vec4f {
     let currentSq = currentLuma * currentLuma;
     let neutral = vec4f(currentLuma, currentLuma, currentSq, currentSq);
+    before = vec3f(currentLuma);
     if (frameReset) { return neutral; }
     let uv = (vec2f(coord) + 0.5) * C.renderSizeInv;
     // Off-screen tested on the motion-only reprojection, as in reconstruct.ts:
@@ -182,6 +230,7 @@ fn lumaPair(
     // closest-value prior would collapse toward the current frame.
     let fraction = pos - base;
     let reprojected = mix(mix(l00, l10, fraction.x), mix(l01, l11, fraction.x), fraction.y) * scale;
+    before = mix(vec3f(reprojected, tapMin, tapMax), vec3f(currentLuma), disocclusion);
     let previousSq = mix(reprojected * reprojected, currentSq, disocclusion);
     return vec4f(currentLuma, previousLuma, currentSq, previousSq);
 }
@@ -271,6 +320,58 @@ fn scaleResponse(sums : vec4f, count : f32, floorBase : f32, memory : f32) -> f3
     return smoothstep(floorValue, floorValue * 3.0, relative);
 }
 
+// A quad's weighted vote: the stops it changed by, the part of that its two
+// frames' ranges leave no overlap for, its size, and the weight. Both frames'
+// contrast sets the weight. Judged by one alone, a speck that appears counts
+// and one that vanishes does not, and a still picture drifts darker.
+fn relightVote(now : f32, nowRange : vec2f, was : f32, wasRange : vec2f) -> vec4f {
+    let black = 1.0e-5;
+    let spread = (nowRange.y - nowRange.x) / max(now * 0.25, black) + (wasRange.y - wasRange.x) / max(was * 0.25, black);
+    let apart = max(log2(max(nowRange.x, black) / max(wasRange.y, black)), 0.0) +
+        min(log2(max(nowRange.y, black) / max(wasRange.x, black)), 0.0);
+    let stops = log2(max(now, black) / max(was, black));
+    return vec4f(stops, apart, abs(stops), 1.0) / (spread * spread + RELIGHT_GRAIN * RELIGHT_GRAIN);
+}
+
+// A block's change of light in stops, from its own votes and those around it.
+fn relightStops(mid : vec4f, coarse : vec4f, wide : vec4f) -> f32 {
+    var votes = wide / max(wide.w, 1.0e-6);
+    let agreement = abs(votes.x) / max(votes.z, 1.0e-6);
+    let noise = RELIGHT_NOISE * inverseSqrt(max(wide.w, 1.0));
+    let heard = smoothstep(noise, 2.0 * noise, abs(votes.x));
+    votes = (coarse + RELIGHT_PRIOR * votes) / (coarse.w + RELIGHT_PRIOR);
+    votes = (mid + RELIGHT_PRIOR * votes) / (mid.w + RELIGHT_PRIOR);
+    let stops = votes.x;
+    let apart = smoothstep(RELIGHT_PROOF_LO, RELIGHT_PROOF_HI, votes.y / select(stops, 1.0, abs(stops) < 1.0e-4));
+    let agreed = smoothstep(RELIGHT_AGREE_LO, RELIGHT_AGREE_HI, agreement) * heard;
+    return clamp(stops, -RELIGHT_MAX, RELIGHT_MAX) * max(apart, agreed) * smoothstep(RELIGHT_LO, RELIGHT_HI, abs(stops));
+}
+
+// What a block's memory says of its latest jump: x = how ordinary it is among
+// the stored ones, y = the mean of the ordinary jumps, z = the usual size of
+// one, both in stops. Shimmer goes back and forth, so it cancels in that mean
+// where a steady drift stays. The usual size is a mean of roots, which a few
+// light changes hardly raise.
+fn relightTrend(words : vec4u, current : f32) -> vec3f {
+    let newest = vec4f(unpack2x16float(words.x), unpack2x16float(words.y));
+    let oldest = vec4f(unpack2x16float(words.z), unpack2x16float(words.w));
+    let newer0 = vec4f(current, newest.xyz);
+    let newer1 = vec4f(newest.w, oldest.xyz);
+    let jumps0 = (newer0 - newest) / max(max(newer0, newest), vec4f(1.0e-6));
+    let jumps1 = (newer1 - oldest) / max(max(newer1, oldest), vec4f(1.0e-6));
+    let root = (dot(sqrt(abs(jumps0.yzw)), vec3f(1.0)) + dot(sqrt(abs(jumps1)), vec4f(1.0))) / 7.0;
+    let usual = max(root * root, 1.0e-5);
+    let ordinary0 = 1.0 - smoothstep(vec4f(RELIGHT_JUMP_LO * usual), vec4f(RELIGHT_JUMP_HI * usual), abs(jumps0));
+    let ordinary1 = 1.0 - smoothstep(vec4f(RELIGHT_JUMP_LO * usual), vec4f(RELIGHT_JUMP_HI * usual), abs(jumps1));
+    let net = dot(jumps0, ordinary0) + dot(jumps1, ordinary1);
+    let travel = dot(abs(jumps0), ordinary0) + dot(abs(jumps1), ordinary1);
+    let count = dot(ordinary0, vec4f(1.0)) + dot(ordinary1, vec4f(1.0));
+    // Jumps that all go one way are a fade. A fast one outruns its mean.
+    let fade = smoothstep(RELIGHT_FADE_LO, RELIGHT_FADE_HI, abs(net) / max(travel, 1.0e-6)) *
+        smoothstep(SHADING_FLOOR_COARSE, 2.0 * SHADING_FLOOR_COARSE, abs(jumps0.x));
+    return vec3f(ordinary0.x * (1.0 - fade), vec2f(net / max(count, 1.0), usual) * 1.4427);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(
     @builtin(global_invocation_id) gid : vec3u,
@@ -291,6 +392,10 @@ fn main(
     let origin = vec2i(gid.xy) * 2;
     let maxCoord = vec2i(C.renderSize) - 1;
     var sums0 = vec4f(0.0);
+    var nowSum = 0.0;
+    var nowRange = vec2f(1.0e9, 0.0);
+    var beforeSum = 0.0;
+    var beforeRange = vec2f(1.0e9, 0.0);
     var moving = select(0.0, 1.0, frameReset);
     for (var y = 0; y < 2; y++) {
         for (var x = 0; x < 2; x++) {
@@ -303,11 +408,17 @@ fn main(
             let disocclusion = clamp(textureLoad(masks, coord, 0).r, 0.0, 1.0);
             let still = length(motion * C.renderSize) < SHADING_MEMORY_STILL_PX && disocclusion < 0.5;
             moving = max(moving, select(1.0, 0.0, still));
-            sums0 += lumaPair(coord, hostLuma * conditioning, hostRatio, conditioning, motion, disocclusion);
+            let known = hostLuma * conditioning;
+            sums0 += lumaPair(coord, known, hostRatio, conditioning, motion, disocclusion);
+            nowSum += known;
+            nowRange = vec2f(min(nowRange.x, known), max(nowRange.y, known));
+            beforeSum += before.x;
+            beforeRange = vec2f(min(beforeRange.x, before.y), max(beforeRange.y, before.z));
         }
     }
     tileSums[lidx] = sums0;
     tileMoving[lidx] = moving;
+    tileVotes[lidx] = relightVote(nowSum, nowRange, beforeSum, beforeRange);
     workgroupBarrier();
 
     // Grid guards sit AFTER the barrier: every invocation must reach it
@@ -320,22 +431,26 @@ fn main(
     let base1 = (lid.xy / 2u) * 2u;
     var sums1 = vec4f(0.0);
     var moving1 = 0.0;
+    var votes1 = vec4f(0.0);
     for (var y = 0u; y < 2u; y++) {
         for (var x = 0u; x < 2u; x++) {
             let index = (base1.y + y) * 8u + base1.x + x;
             sums1 += tileSums[index];
             moving1 = max(moving1, tileMoving[index]);
+            votes1 += tileVotes[index];
         }
     }
 
     let base2 = (lid.xy / 4u) * 4u;
     var sums2 = vec4f(0.0);
     var moving2 = 0.0;
+    var votes2 = vec4f(0.0);
     for (var y = 0u; y < 4u; y++) {
         for (var x = 0u; x < 4u; x++) {
             let index = (base2.y + y) * 8u + base2.x + x;
             sums2 += tileSums[index];
             moving2 = max(moving2, tileMoving[index]);
+            votes2 += tileVotes[index];
         }
     }
 
@@ -355,6 +470,41 @@ fn main(
     }
     if (all((lid.xy & vec2u(3u)) == vec2u(0u))) {
         textureStore(blockMemoryOut, coarseCoord, memoryUpdate(coarseWords, coarseMean, moving2 > 0.5));
+    }
+
+    //* Relight — from the whole 16×16 tile as well.
+    if (all((lid.xy & vec2u(1u)) == vec2u(0u))) {
+        var votes3 = vec4f(0.0);
+        for (var i = 0u; i < 64u; i++) { votes3 += tileVotes[i]; }
+        var stops = relightStops(votes1, votes2, votes3);
+        // Where the jump is an ordinary one, follow the drift instead.
+        var ordinary = 0.0;
+        var drift = 0.0;
+        var usual = 0.0;
+        for (var block = 0u; block < 4u; block++) {
+            let corner = vec2u(block & 1u, block >> 1u);
+            var sum = 0.0;
+            var weight = 0.0;
+            var moved = 0.0;
+            for (var i = 0u; i < 16u; i++) {
+                let index = (corner.y * 4u + (i >> 2u)) * 8u + corner.x * 4u + (i & 3u);
+                sum += tileSums[index].x;
+                weight += tileVotes[index].w;
+                moved = max(moved, tileMoving[index]);
+            }
+            if (moved > 0.5) { continue; }
+            let words = textureLoad(blockMemoryIn, vec2i((gid.xy / 8u) * 2u + corner) + vec2i(0, midRows), 0);
+            let trend = relightTrend(words, sum / 64.0 * memoryScale);
+            ordinary += weight * trend.x;
+            drift += weight * trend.x * trend.y;
+            usual += weight * trend.x * trend.z;
+        }
+        drift /= max(ordinary, 1.0e-6);
+        usual /= max(ordinary, 1.0e-6);
+        drift *= smoothstep(RELIGHT_LO, RELIGHT_HI, abs(drift));
+        drift *= smoothstep(RELIGHT_DRIFT_LO, RELIGHT_DRIFT_HI, abs(drift) / max(usual, 1.0e-6));
+        stops = mix(stops, drift, ordinary / max(votes3.w, 1.0e-6));
+        textureStore(relightOut, midCoord, vec4f(exp2(stops) - 1.0, 0.0, 0.0, 0.0));
     }
 
     //* Resolve — strongest floor-gated mean-ratio across the coarse scales.

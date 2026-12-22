@@ -73,8 +73,8 @@ const BASELINE_BINDING_COUNTS: Record<string, number> = {
     depthClip: 7,
     reconstructCrossFrame: 7,
     // 11 since 2026-10-05: per-block memory in/out (NEXT-STEPS §14).
-    shadingChange: 11,
-    accumulate: 13,
+    shadingChange: 12,
+    accumulate: 14,
     // 8 since 2026-11-20: the GPU reset signal, resolved into exposure .a —
     // the frozen serial form too (it shares the head and epilogue).
     luminancePyramid: 8,
@@ -122,7 +122,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // 2026-11-20: reset read from the exposure texel's resolved .a too (the
     // GPU reset signal), not FLAG_RESET alone. 2026-11-20: FLAG_SHADING_PRIME
     // runs a first frame after turning on mid-history as a reset (NEXT-STEPS §18).
-    shadingChange: '9de820c9',
+    // 2026-12-22: also writes the relight (was '9de820c9').
+    shadingChange: '665ac870',
     // Updated 2026-07-21: DeltaPreExposure history correction (NEXT-STEPS item 2);
     // 2026-08-25: alpha resolved alongside color into the locks buffer's .a;
     // 2026-10-02: the alpha clamp takes the color path's still-scene relax;
@@ -141,7 +142,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // (Metal truncates; was '733e241f', see NEXT-STEPS §26).
     // 2026-12-17: rn16 rounds on the f32 bits (pack2x16float truncates on D3D12;
     // was '7b93a0ff', NEXT-STEPS §26).
-    accumulate: '591b43f1',
+    // 2026-12-22: history scaled by the relight (was '591b43f1').
+    accumulate: '3a6e4316',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a
@@ -677,6 +679,32 @@ describe('shading-change block memory', () => {
         // so the gate never trips and a darkening step is hidden — e.g. right
         // after the detector is re-enabled, when Upscaler zeroes the memory.
         expect(SHADING_CHANGE_SHADER).toContain('if (restart || all(words == vec4u(0u))) {');
+    });
+});
+
+describe('relight', () => {
+    it('scales history by the change of light before rectifying it', () => {
+        expect(SHADING_CHANGE_SHADER).toContain(
+            '@group(0) @binding(11) var relightOut : texture_storage_2d<rgba16float, write>;',
+        );
+        expect(ACCUMULATE_SHADER).toContain(
+            'historyRatio = historyRatio * (1.0 + textureSampleLevel(relightTex, linearSampler, blocks, 0.0).r);',
+        );
+        expect(ACCUMULATE_SHADER.indexOf('//* Relight'))
+            .toBeLessThan(ACCUMULATE_SHADER.indexOf('//* History Rectification'));
+    });
+
+    it('follows the drift, not the jump, where blocks shimmer (bench Q18)', () => {
+        expect(SHADING_CHANGE_SHADER).toContain('stops = mix(stops, drift, ordinary / max(votes3.w, 1.0e-6));');
+        // Shimmer alone averages to about 0.15 of the usual jump.
+        const from = /const RELIGHT_DRIFT_LO : f32 = ([\d.]+);/.exec(SHADING_CHANGE_SHADER);
+        expect(Number(from?.[1])).toBeGreaterThan(0.15);
+    });
+
+    it('weighs a quad by the contrast of both frames', () => {
+        // By one frame alone, a speck that appears counts and one that vanishes
+        // does not, and a still picture drifts darker.
+        expect(SHADING_CHANGE_SHADER).toContain('(nowRange.y - nowRange.x) / max(now * 0.25, black) + (wasRange.y - wasRange.x) / max(was * 0.25, black)');
     });
 });
 

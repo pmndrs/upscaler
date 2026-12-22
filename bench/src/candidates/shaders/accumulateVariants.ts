@@ -116,16 +116,11 @@ export const ACCUMULATE_TAP_CLAMP_HISTORY_SHADER = replaceHistoryDeRing(
     return vec4f(clamp(result.rgb, tapLo, tapHi), max(result.a, 0.0));`,
 );
 
-/** Production's history exposure delta (issue #99), from its first load to its rescale. */
-const HISTORY_EXPOSURE_DELTA = /* wgsl */ `    let framePrev = textureLoad(exposurePrevTex, vec2i(0), 0);
-    var historyRatio = 1.0;
-    if (framePrev.b > 1.0e-4 && frameInfo.b > 1.0e-4) { historyRatio = frameInfo.b / framePrev.b; }
-    if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
+/** Production's conditioning-exposure part of the history correction (issue #99). */
+const CONDITIONING_DELTA = /* wgsl */ `    if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
         historyRatio = historyRatio * (exposure / framePrev.r);
     }
-    if (abs(historyRatio - 1.0) > 1.0e-3) {
-        history = vec4f(tonemapInvertible(tonemapInvert(history.rgb) * historyRatio), history.a);
-    }`;
+`;
 
 /**
  * Frozen pre-#99 history correction: host pre-exposure only, so a fixed or
@@ -135,13 +130,8 @@ const HISTORY_EXPOSURE_DELTA = /* wgsl */ `    let framePrev = textureLoad(expos
  */
 export const ACCUMULATE_UNCORRECTED_CONDITIONING_SHADER = replaceOnce(
     ACCUMULATE_SHADER,
-    HISTORY_EXPOSURE_DELTA,
-    /* wgsl */ `    let hostPrev = textureLoad(exposurePrevTex, vec2i(0), 0).b;
-    var hostRatio = 1.0;
-    if (hostPrev > 1.0e-4 && frameInfo.b > 1.0e-4) { hostRatio = frameInfo.b / hostPrev; }
-    if (abs(hostRatio - 1.0) > 1.0e-3) {
-        history = vec4f(tonemapInvertible(tonemapInvert(history.rgb) * hostRatio), history.a);
-    }`,
+    CONDITIONING_DELTA,
+    '',
 );
 
 /**

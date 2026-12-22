@@ -384,6 +384,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     // This frame is the detector's first after turning on: it seeds its luma
     // history + block memory and publishes no response (FLAG_SHADING_PRIME).
     private _shadingPrime = false;
+    // How much brighter the light on each 4×4 render block is than last frame.
+    private _relight: GPUTexture | null = null;
     private readonly _holdOptionalPass: ((pass: OptionalPass) => boolean) | null;
 
     //* Published Guides (contract: docs/temporal-guides.md)
@@ -1477,6 +1479,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         //* Shading Change — fused multi-scale block-mean detector (skipped
         //* entirely when the detector is off; accumulate then reads a zero dummy).
         let shadingSignalView = this._reactiveDummy!.createView();
+        let relightView = shadingSignalView;
         if (!this._effectiveSettings.detectShadingChanges) {
             this._shadingMemoryStale = true;
             this._shadingEncoded = false;
@@ -1505,6 +1508,8 @@ export class UpscalerCore<THandle = GPUTexture> {
                 this._masks!.createView(),
                 shadingMemoryIn.createView(),
                 this._shadingBlockMemory![1 - this._historyIndex].createView(),
+                // The bench's frozen forms have no relight.
+                ...(this._shadingChangeShader ? [] : [this._relight!.createView()]),
             ]);
             const shadingPass = encoder.beginComputePass({
                 label: 'upscale-shading-change',
@@ -1520,6 +1525,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             );
             shadingPass.end();
             shadingSignalView = this._shadingSignal!.createView();
+            if (!this._shadingChangeShader) relightView = this._relight!.createView();
             this._shadingEncoded = true;
         }
 
@@ -1538,6 +1544,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             reactiveView,
             exposurePrev.createView(),
             shadingSignalView,
+            relightView,
         ]);
         const accumulatePass = encoder.beginComputePass({
             label: 'upscale-accumulate',
@@ -1838,7 +1845,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                 this._createTexture('shading-memory-1', memoryWidth, memoryHeight, 'rgba32uint', GPUTextureUsage.COPY_DST),
             ];
             this._shadingMemoryStale = false;
-
+            this._relight = this._createTexture('shading-relight', memoryWidth, Math.max(1, Math.ceil(rh / 4)), 'rgba16float');
         }
 
         this._guides =
@@ -1932,5 +1939,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._shadingBlockMemory.forEach((texture) => texture.destroy());
             this._shadingBlockMemory = null;
         }
+        this._relight?.destroy();
+        this._relight = null;
     }
 }

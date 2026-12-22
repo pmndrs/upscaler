@@ -680,7 +680,15 @@ and replace them only inside the coordinated parity resolver tested on
   values it has already taken; the frame pair alone could not tell that from a change
   (bench Q18: 3.3% / 5.6% of the frame firing at ratio 2 / 3 → 0.12% / 0.20%). Blocks
   with motion, disocclusion or a reset restart their memory, so under motion the
-  detector is unchanged (`bench/docs/NEXT-STEPS.md` §14).
+  detector is unchanged (`bench/docs/NEXT-STEPS.md` §14). The pass also writes a
+  **relight** per 4×4 block: how much brighter its light is than last frame. Accumulate
+  scales history by it before rectification, which alone lets stale light survive
+  wherever contrast widens the box, as rings around it. Each 2×2 quad votes with the
+  stops its mean moved by, flat quads the loudest, pooled over the block and its 16×16
+  tile. Where a block's memory shows its mean jumping as much every frame (aliasing on a
+  still camera), the average of those jumps stands in for the latest: shimmer cancels in
+  it and a drift stays. Lag, meanAbs (`measure-drift-lag.mjs`, ratio 2): Q15 3.55 → 2.73,
+  Q9 3.61 → 2.56. Still flicker (`measure-convergence.mjs`): Q18 2.351 → 2.386.
 - **FSR 3.1.5 behavior:** Builds a signed-difference SPD from corrected
   current/previous luma over multiple mips, in two passes with dedicated mip
   resources.
