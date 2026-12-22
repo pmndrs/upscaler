@@ -216,6 +216,7 @@ textures your engine samples. The `allocateTexture` option decides what they are
 type TextureAllocator<THandle> = (desc: {
     label: string; width: number; height: number;
     format: 'r32float' | 'rgba8unorm' | 'rgba16float';
+    drawn?: boolean;
 }) => { gpu: GPUTexture; handle: THandle; destroy(): void };
 ```
 
@@ -229,6 +230,11 @@ type TextureAllocator<THandle> = (desc: {
 - **Requirements on `gpu`:** exactly the requested size and format, one mip level,
   one sample, `TEXTURE_BINDING | STORAGE_BINDING` usage. `r32float` isn't filterable,
   so the engine must sample those with a nearest sampler or `textureLoad`.
+- **`drawn` textures:** with `displayPasses: 'render'` the core draws the display-size
+  passes (accumulate, RCAS, blit, EASU) as fullscreen triangles instead of dispatching
+  them, which is far cheaper on tile-based mobile GPUs. The output, history and locks
+  then arrive with `drawn: true` and need `TEXTURE_BINDING | RENDER_ATTACHMENT` usage;
+  `STORAGE_BINDING` isn't used. The default, `'compute'`, asks for none.
 - Internal working textures nobody else reads (scratch buffers, the second half of
   each ping-pong pair) stay raw `device.createTexture()` allocations and never reach
   the allocator.

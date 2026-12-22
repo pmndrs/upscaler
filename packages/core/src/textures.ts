@@ -12,6 +12,12 @@ export interface CoreTextureDescriptor {
     readonly width: number;
     readonly height: number;
     readonly format: CoreTextureFormat;
+    /**
+     * True when the core draws to this texture from a render pass
+     * (`displayPasses: 'render'`) and never stores to it from a compute pass.
+     * It then needs `RENDER_ATTACHMENT` usage in place of `STORAGE_BINDING`.
+     */
+    readonly drawn?: boolean;
 }
 
 /**
@@ -20,7 +26,8 @@ export interface CoreTextureDescriptor {
  * Babylon `InternalTexture`, … or the `GPUTexture` itself).
  *
  * Requirements on {@link gpu}: exactly the descriptor's size and format, one
- * mip level, one sample, and `TEXTURE_BINDING | STORAGE_BINDING` usage.
+ * mip level, one sample, and `TEXTURE_BINDING | STORAGE_BINDING` usage, or
+ * `TEXTURE_BINDING | RENDER_ATTACHMENT` when the descriptor says `drawn`.
  * `r32float` is not filterable, so an engine handle for it must sample nearest.
  */
 export interface CoreTexture<THandle = GPUTexture> {
@@ -39,7 +46,9 @@ export type TextureAllocator<THandle = GPUTexture> = (descriptor: CoreTextureDes
 /**
  * The default allocator: plain `device.createTexture()`, with the
  * `GPUTexture` as its own handle. `COPY_SRC` is added so a raw consumer can
- * read results back.
+ * read results back. A `drawn` texture is left without `STORAGE_BINDING`:
+ * Metal keeps a texture that shaders may write in a form that costs more to
+ * draw to and to sample.
  * @param device - The device the core runs on
  * @returns An allocator for {@link UpscalerCore}'s `allocateTexture` option
  */
@@ -49,7 +58,8 @@ export function createDeviceTextureAllocator(device: GPUDevice): TextureAllocato
             label: descriptor.label,
             size: { width: descriptor.width, height: descriptor.height },
             format: descriptor.format,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC |
+                (descriptor.drawn ? GPUTextureUsage.RENDER_ATTACHMENT : GPUTextureUsage.STORAGE_BINDING),
         });
         return { gpu, handle: gpu, destroy: () => gpu.destroy() };
     };
