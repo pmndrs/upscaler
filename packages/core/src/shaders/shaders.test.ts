@@ -141,7 +141,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // (Metal truncates; was '733e241f', see NEXT-STEPS §26).
     // 2026-12-17: rn16 rounds on the f32 bits (pack2x16float truncates on D3D12;
     // was '7b93a0ff', NEXT-STEPS §26).
-    accumulate: '591b43f1',
+    // 2026-12-22: the upsample weights from three kernel values an axis; same bits (was '591b43f1').
+    accumulate: 'd0c60cac',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a

@@ -114,13 +114,13 @@ const STILL_MOTION_HI : f32 = 0.5;     // ...and where it is fully off
 // surface re-converges to its new shading instead of ghosting the old.
 const SHADING_AGE : f32 = 0.75;        // max fraction of accumulation dropped on a full change
 
-// Lanczos2 kernel (the same window FSR2 uses for its upsample taps).
-fn lanczos2(x : f32) -> f32 {
+// Lanczos2 kernel (the same window FSR2 uses for its upsample taps), for the
+// three taps along one axis at once.
+fn lanczos2(x : vec3f) -> vec3f {
     let ax = abs(x);
-    if (ax < 1.0e-4) { return 1.0; }
-    if (ax >= 2.0) { return 0.0; }
-    let px = PI * ax;
-    return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+    let px = PI * max(ax, vec3f(1.0e-4));
+    let lobe = 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+    return select(select(lobe, vec3f(0.0), ax >= vec3f(2.0)), vec3f(1.0), ax < vec3f(1.0e-4));
 }
 
 // Catmull-Rom history sampling via 5 bilinear fetches (Jimenez SIGGRAPH'16).
@@ -226,11 +226,18 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     var alphaMin = 1.0e5;
     var alphaMax = -1.0e5;
 
+    // The kernel is separable and a clamped tap keeps its column and its row,
+    // so six evaluations give the nine weights that one per tap and axis did.
+    let tapMin = vec2f(clamp(baseTexel - 1, vec2i(0), maxCoord));
+    let tapMid = vec2f(clamp(baseTexel, vec2i(0), maxCoord));
+    let tapMax = vec2f(clamp(baseTexel + 1, vec2i(0), maxCoord));
+    let weightX = lanczos2(srcPos.x - vec3f(tapMin.x, tapMid.x, tapMax.x));
+    let weightY = lanczos2(srcPos.y - vec3f(tapMin.y, tapMid.y, tapMax.y));
+
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let coord = clamp(baseTexel + vec2i(x, y), vec2i(0), maxCoord);
-            let d = srcPos - vec2f(coord);
-            let w = lanczos2(d.x) * lanczos2(d.y);
+            let w = weightX[x + 1] * weightY[y + 1];
             let src = textureLoad(inputColor, coord, 0);
             let c = tonemapInvertible(src.rgb * exposure);
             colorSum += c * w;
