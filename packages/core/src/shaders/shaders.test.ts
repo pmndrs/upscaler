@@ -123,8 +123,9 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // GPU reset signal), not FLAG_RESET alone. 2026-11-20: FLAG_SHADING_PRIME
     // runs a first frame after turning on mid-history as a reset (NEXT-STEPS §18).
     // 2026-12-22: also writes the relight (was '9de820c9').
-    // 2026-12-26: off-screen quads no longer vote on the relight (was '665ac870').
-    shadingChange: 'c23aa416',
+    // 2026-12-22: a thread per 4×4 block (was '665ac870').
+    // 2026-12-26: off-screen quads no longer vote on the relight (was '98bfedae').
+    shadingChange: '0ce9e722',
     // Updated 2026-07-21: DeltaPreExposure history correction (NEXT-STEPS item 2);
     // 2026-08-25: alpha resolved alongside color into the locks buffer's .a;
     // 2026-10-02: the alpha clamp takes the color path's still-scene relax;
@@ -652,27 +653,24 @@ describe('shading-change block memory', () => {
             '> SHADING_MEMORY_JUMP_GAIN * flicker) {\n        return 1.0;',
         );
         expect(SHADING_CHANGE_SHADER).toContain(
-            'let relative = min(1.0 - min(sums.x, sums.y) / maximum, memory);',
+            'if (!moving) { relative = min(relative, memoryDistance(words, mean)); }',
         );
         expect(SHADING_CHANGE_SHADER).toContain(
-            'scaleResponse(sums1, 16.0, SHADING_FLOOR_MID, midMemory)',
+            'scaleResponse(sums1, 16.0, SHADING_FLOOR_MID, midWords, midMean, moving1)',
         );
         expect(SHADING_CHANGE_SHADER).toContain(
-            'scaleResponse(sums2, 64.0, SHADING_FLOOR_COARSE, coarseMemory)',
+            'scaleResponse(sums2, 64.0, SHADING_FLOOR_COARSE, coarseWords, coarseMean, moving2 > 0.5)',
         );
     });
 
     it('restarts the memory of blocks that moved, disoccluded or reset', () => {
-        expect(SHADING_CHANGE_SHADER).toContain('var moving = select(0.0, 1.0, frameReset);');
-        expect(SHADING_CHANGE_SHADER).toContain(
-            'select(memoryDistance(midWords, midMean), 1.0, moving1 > 0.5)',
-        );
+        expect(SHADING_CHANGE_SHADER).toContain('quad.moving = frameReset || !all(still);');
+        expect(SHADING_CHANGE_SHADER).toContain('memoryUpdate(midWords, midMean, moving1)');
         expect(SHADING_CHANGE_SHADER).toContain(
             'memoryUpdate(coarseWords, coarseMean, moving2 > 0.5)',
         );
-        // One writer per block: its top-left thread.
+        // One writer per 8×8 block: its top-left thread.
         expect(SHADING_CHANGE_SHADER).toContain('if (all((lid.xy & vec2u(1u)) == vec2u(0u))) {');
-        expect(SHADING_CHANGE_SHADER).toContain('if (all((lid.xy & vec2u(3u)) == vec2u(0u))) {');
     });
 
     it('restarts an empty (all-zero) memory instead of pushing into it', () => {
@@ -814,8 +812,8 @@ describe('reset (issue #102)', () => {
         // The prime bit lives only in this shader; its literal must match the writer's.
         expect(SHADING_CHANGE_SHADER).toContain(`const FLAG_SHADING_PRIME : u32 = ${FLAG_SHADING_PRIME}u;`);
         expect(WGSL_CONSTANTS).not.toContain('FLAG_SHADING_PRIME');
-        expect(SHADING_CHANGE_SHADER).toContain('if (frameReset) { return neutral; }');
-        expect(SHADING_CHANGE_SHADER).toContain('var moving = select(0.0, 1.0, frameReset);');
+        expect(SHADING_CHANGE_SHADER).toContain('let unknown = vec4<bool>(frameReset) |');
+        expect(SHADING_CHANGE_SHADER).toContain('quad.moving = frameReset || !all(still);');
         // No pass may honour the CPU flag alone (it would ignore a GPU cut).
         const sources = [
             ACCUMULATE_SHADER, SHADING_CHANGE_SHADER, LUMINANCE_PYRAMID_SHADER, DEPTH_CLIP_SHADER,

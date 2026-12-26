@@ -124,7 +124,7 @@ veloc ─┘  (dilate +      dilatedDepth   │        Lanczos2 upsample        
    `@pmndrs/downsampler`'s generated scalar reduction (`internal/EveryTexelExposure.ts`);
    above that, 1024 bilinear taps in one workgroup, which are steady there and
    cheaper (`bench/docs/NEXT-STEPS.md` §17).
-4. **Shading change** (`shadingChange.ts`): one fused half-resolution dispatch
+4. **Shading change** (`shadingChange.ts`): one fused quarter-resolution dispatch
    comparing block-mean luma at 4×4 and 8×8 against a one-frame luma history. Per texel
    the previous value is the closest one in the reprojected bilinear footprint's tap
    range, so differences jitter alone explains read 0, and the noise floor pools both

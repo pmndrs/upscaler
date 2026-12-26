@@ -142,8 +142,8 @@ signed luma-difference mip chain, then the resolve reads multiple mips to detect
 shading changes. The per-texel metric is a relative difference
 (`1 − min/max`) averaged over each mip footprint.
 
-**Ours:** one fused half-resolution dispatch (`shadingChange.ts`). An 8×8 workgroup with
-a 2×2 render block per thread covers exactly one 16×16 render tile, so every reduction
+**Ours:** one fused quarter-resolution dispatch (`shadingChange.ts`). An 8×8 workgroup with
+a 4×4 render block per thread covers exactly four 16×16 render tiles, so every reduction
 scale (4×4, 8×8) is workgroup-shared-memory-local — no mip textures, no second pass, no
 per-tap re-loads of the 1×1 frame-info texels.
 
