@@ -45,7 +45,8 @@ import { assembleShader } from './wgsl';
  * - 10: reactive mask, render size (r = reactivity; 1×1 dummy when absent)
  * - 11: previous frame's exposure, 1×1 (b = last frame's host pre-exposure,
  *       for FSR3-style DeltaPreExposure history correction; r = last frame's
- *       conditioning exposure, corrected for when fixed or app-supplied)
+ *       conditioning exposure, corrected for when fixed, app-supplied or with
+ *       the relight)
  * - 12: shading-change response, ceil(render/2) (r32float from
  *       shadingChange.ts; 1×1 zero dummy when the detector is off)
  * - 13: relight, ceil(render/4) (rgba16float from shadingChange.ts; r = how much
@@ -287,14 +288,15 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     // A fixed or app-supplied CONDITIONING exposure is corrected the same way
     // (issue #99): history was encoded under last frame's value (.r), and an
     // app can step it in one frame, which decoded as a 15–160 % brightness pop
-    // that took 50+ frames to fade. Auto-exposure is deliberately left
-    // uncorrected: it tracks the scene's own brightness, so decoding old
-    // history at the new exposure moves it toward the new lighting, and
-    // correcting it measured 55 % more drift lag (bench/docs/NEXT-STEPS.md §23).
+    // that took 50+ frames to fade. Auto-exposure is corrected only while the
+    // relight below runs. Without it, decoding old history at the new exposure is
+    // what moves it toward the new lighting, and correcting that measured 55 %
+    // more drift lag (bench/docs/NEXT-STEPS.md §23). With it, the uncorrected
+    // drift is counted twice.
     let framePrev = textureLoad(exposurePrevTex, vec2i(0), 0);
     var historyRatio = 1.0;
     if (framePrev.b > 1.0e-4 && frameInfo.b > 1.0e-4) { historyRatio = frameInfo.b / framePrev.b; }
-    if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
+    if ((hasFlag(FLAG_SHADING_CHANGE) || !hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
         historyRatio = historyRatio * (exposure / framePrev.r);
     }
     //* Relight

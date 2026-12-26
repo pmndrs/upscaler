@@ -144,7 +144,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // 2026-12-17: rn16 rounds on the f32 bits (pack2x16float truncates on D3D12;
     // was '7b93a0ff', NEXT-STEPS §26).
     // 2026-12-22: history scaled by the relight (was '591b43f1').
-    accumulate: '3a6e4316',
+    // 2026-12-22: auto-exposure corrected too while the relight runs (was '3a6e4316').
+    accumulate: '55d35a12',
     // 2026-10-08: 1/16-stop adaptation dead-band, so the jitter-phase wobble of
     // the metered log-average no longer re-conditions history on still scenes.
     // 2026-11-11: the 1024 metering taps split across the 64 lanes, then a
@@ -499,10 +500,10 @@ describe('conditioning-exposure history correction (issue #99)', () => {
     // rescaled by this frame's over last frame's conditioning exposure (.r of
     // binding 11, already loaded for the host delta: no new fetch, no UBO
     // change). Auto-exposure stays uncorrected (NEXT-STEPS §23).
-    it('folds the conditioning ratio into the host delta, outside auto-exposure only', () => {
+    it('folds the conditioning ratio into the host delta, under auto-exposure only with the relight', () => {
         expect(ACCUMULATE_SHADER.match(/textureLoad\(exposurePrevTex/g)).toHaveLength(1);
         expect(ACCUMULATE_SHADER).toContain(
-            'if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {',
+            'if ((hasFlag(FLAG_SHADING_CHANGE) || !hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {',
         );
         expect(ACCUMULATE_SHADER).toContain('historyRatio = historyRatio * (exposure / framePrev.r);');
         expect(ACCUMULATE_SHADER).toContain(
