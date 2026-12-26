@@ -124,7 +124,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // runs a first frame after turning on mid-history as a reset (NEXT-STEPS §18).
     // 2026-12-22: also writes the relight (was '9de820c9').
     // 2026-12-22: a thread per 4×4 block (was '665ac870').
-    shadingChange: '98bfedae',
+    // 2026-12-26: off-screen quads no longer vote on the relight (was '98bfedae').
+    shadingChange: '0ce9e722',
     // Updated 2026-07-21: DeltaPreExposure history correction (NEXT-STEPS item 2);
     // 2026-08-25: alpha resolved alongside color into the locks buffer's .a;
     // 2026-10-02: the alpha clamp takes the color path's still-scene relax;
@@ -697,6 +698,11 @@ describe('relight', () => {
         // Shimmer alone averages to about 0.15 of the usual jump.
         const from = /const RELIGHT_DRIFT_LO : f32 = ([\d.]+);/.exec(SHADING_CHANGE_SHADER);
         expect(Number(from?.[1])).toBeGreaterThan(0.15);
+    });
+
+    it('ignores quads past the edge', () => {
+        // Clamped texels repeat, so an off-screen quad reads as perfectly flat.
+        expect(SHADING_CHANGE_SHADER).toContain('any(origin >= maxCoord)');
     });
 
     it('weighs a quad by the contrast of both frames', () => {

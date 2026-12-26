@@ -687,7 +687,7 @@ and replace them only inside the coordinated parity resolver tested on
   stops its mean moved by, flat quads the loudest, pooled over the block and its 16×16
   tile. Where a block's memory shows its mean jumping as much every frame (aliasing on a
   still camera), the average of those jumps stands in for the latest: shimmer cancels in
-  it and a drift stays. Lag, meanAbs (`measure-drift-lag.mjs`, ratio 2): Q15 3.55 → 2.73,
+  it and a drift stays. Quads past the screen edge do not vote. Lag, meanAbs (`measure-drift-lag.mjs`, ratio 2): Q15 3.55 → 2.73,
   Q9 3.61 → 2.56. Still flicker (`measure-convergence.mjs`): Q18 2.351 → 2.386.
 - **FSR 3.1.5 behavior:** Builds a signed-difference SPD from corrected
   current/previous luma over multiple mips, in two passes with dedicated mip

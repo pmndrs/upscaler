@@ -272,6 +272,9 @@ fn readQuad(origin : vec2i, hostRatio : f32, conditioning : f32) -> Quad {
     quad.moving = frameReset || !all(still);
     let least = mix(tapMin, current, hidden);
     let most = mix(tapMax, current, hidden);
+    // Past the edge every texel repeats the last one, which would read as the
+    // flattest wall there is and outvote the whole tile.
+    if (any(origin >= maxCoord)) { return quad; }
     quad.votes = relightVote(
         quad.sums.x,
         vec2f(min(min(current.x, current.y), min(current.z, current.w)), max(max(current.x, current.y), max(current.z, current.w))),
