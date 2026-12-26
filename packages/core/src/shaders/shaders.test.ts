@@ -123,7 +123,8 @@ const BASELINE_FINGERPRINTS: Record<string, string> = {
     // GPU reset signal), not FLAG_RESET alone. 2026-11-20: FLAG_SHADING_PRIME
     // runs a first frame after turning on mid-history as a reset (NEXT-STEPS §18).
     // 2026-12-22: also writes the relight (was '9de820c9').
-    shadingChange: '665ac870',
+    // 2026-12-26: off-screen quads no longer vote on the relight (was '665ac870').
+    shadingChange: 'c23aa416',
     // Updated 2026-07-21: DeltaPreExposure history correction (NEXT-STEPS item 2);
     // 2026-08-25: alpha resolved alongside color into the locks buffer's .a;
     // 2026-10-02: the alpha clamp takes the color path's still-scene relax;
@@ -699,6 +700,11 @@ describe('relight', () => {
         // Shimmer alone averages to about 0.15 of the usual jump.
         const from = /const RELIGHT_DRIFT_LO : f32 = ([\d.]+);/.exec(SHADING_CHANGE_SHADER);
         expect(Number(from?.[1])).toBeGreaterThan(0.15);
+    });
+
+    it('ignores quads past the edge', () => {
+        // Clamped texels repeat, so an off-screen quad reads as perfectly flat.
+        expect(SHADING_CHANGE_SHADER).toContain('any(origin >= maxCoord)');
     });
 
     it('weighs a quad by the contrast of both frames', () => {

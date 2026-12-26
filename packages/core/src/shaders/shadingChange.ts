@@ -418,7 +418,9 @@ fn main(
     }
     tileSums[lidx] = sums0;
     tileMoving[lidx] = moving;
-    tileVotes[lidx] = relightVote(nowSum, nowRange, beforeSum, beforeRange);
+    // Past the edge every texel repeats the last one, which would read as the
+    // flattest wall there is and outvote the whole tile.
+    tileVotes[lidx] = select(relightVote(nowSum, nowRange, beforeSum, beforeRange), vec4f(0.0), any(origin >= maxCoord));
     workgroupBarrier();
 
     // Grid guards sit AFTER the barrier: every invocation must reach it
