@@ -12,7 +12,8 @@ const bindings = (source: string) =>
         .sort((a, b) => a - b);
 
 // Every identity plugs into production's shading-change bind group through
-// Upscaler's bench-only `_shadingChangeShader`, so all must declare 0–10.
+// Upscaler's bench-only `_shadingChangeShader`, so all must declare 0–10. The
+// relight output (11) is production's alone.
 describe('shading-change memory candidates (NEXT-STEPS §14)', () => {
     const candidates = {
         range4: buildShadingRecurrenceShader({ mode: 'range', slots: 4 }),
@@ -24,8 +25,8 @@ describe('shading-change memory candidates (NEXT-STEPS §14)', () => {
     };
 
     it("declares production's bindings", () => {
-        const expected = bindings(SHADING_CHANGE_SHADER);
-        expect(expected).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        const expected = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        expect(bindings(SHADING_CHANGE_SHADER)).toEqual([...expected, 11]);
         for (const source of Object.values(candidates)) expect(bindings(source)).toEqual(expected);
     });
 

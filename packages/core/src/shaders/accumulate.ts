@@ -48,6 +48,8 @@ import { assembleShader } from './wgsl';
  *       conditioning exposure, corrected for when fixed or app-supplied)
  * - 12: shading-change response, ceil(render/2) (r32float from
  *       shadingChange.ts; 1×1 zero dummy when the detector is off)
+ * - 13: relight, ceil(render/4) (rgba16float from shadingChange.ts; r = how much
+ *       brighter the light is than last frame, less one; same dummy)
  */
 export const ACCUMULATE_SHADER = assembleShader(
     WGSL_CONSTANTS,
@@ -67,6 +69,7 @@ export const ACCUMULATE_SHADER = assembleShader(
 @group(0) @binding(10) var reactiveMask : texture_2d<f32>;
 @group(0) @binding(11) var exposurePrevTex : texture_2d<f32>;
 @group(0) @binding(12) var shadingChangeTex : texture_2d<f32>;
+@group(0) @binding(13) var relightTex : texture_2d<f32>;
 
 const PI : f32 = 3.14159265358979;
 // How hard a fully-reactive pixel snaps to the current frame in the blend.
@@ -293,6 +296,14 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     if (framePrev.b > 1.0e-4 && frameInfo.b > 1.0e-4) { historyRatio = frameInfo.b / framePrev.b; }
     if ((!hasFlag(FLAG_AUTO_EXPOSURE) || hasFlag(FLAG_EXTERNAL_EXPOSURE)) && framePrev.r > 1.0e-4) {
         historyRatio = historyRatio * (exposure / framePrev.r);
+    }
+    //* Relight
+    // Bring history to this frame's light, so rectification has only detail to
+    // judge. Left to the clip, stale light survives wherever the texture is
+    // contrasty enough to widen the box, and rings around stains and seams.
+    if (hasFlag(FLAG_SHADING_CHANGE)) {
+        let blocks = uv * C.renderSize / (4.0 * vec2f(textureDimensions(relightTex)));
+        historyRatio = historyRatio * (1.0 + textureSampleLevel(relightTex, linearSampler, blocks, 0.0).r);
     }
     if (abs(historyRatio - 1.0) > 1.0e-3) {
         history = vec4f(tonemapInvertible(tonemapInvert(history.rgb) * historyRatio), history.a);

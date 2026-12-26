@@ -1057,6 +1057,8 @@ export class CandidateUpscaler {
             reactiveView,
             exposurePrev.createView(),
             shadingSignalView,
+            // No relight here: zero leaves history unscaled.
+            this._reactiveDummy!.createView(),
         ]);
         const accumulatePass = encoder.beginComputePass({
             label: 'upscale-accumulate',
